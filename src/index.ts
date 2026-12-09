@@ -1,0 +1,45 @@
+import { buildApp } from "./app.js";
+import { loadConfig } from "./config.js";
+import { createMysqlPool, pingMysql } from "./db/mysql.js";
+import { createRedisClient, pingRedis } from "./db/redis.js";
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const mysqlPool = createMysqlPool(config.mysql);
+  const redisClient = createRedisClient(config.redisUrl);
+
+  const app = buildApp({
+    pingMysql: () => pingMysql(mysqlPool),
+    pingRedis: () => pingRedis(redisClient),
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    app.log.info({ signal }, "Shutting down MCP-Gatekeeper gracefully");
+    try {
+      await app.close();
+      await mysqlPool.end();
+      if (redisClient.status !== "end") {
+        await redisClient.quit().catch(() => {
+          redisClient.disconnect();
+        });
+      }
+      process.exit(0);
+    } catch (err) {
+      app.log.error(err, "Error during graceful shutdown");
+      process.exit(1);
+    }
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+  await app.listen({ port: config.port, host: config.host });
+}
+
+main().catch((err) => {
+  console.error("Failed to start MCP-Gatekeeper:", err);
+  process.exit(1);
+});
