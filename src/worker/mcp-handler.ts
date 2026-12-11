@@ -1,6 +1,16 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  truncateHeadTail6040,
+  type ArtifactStore,
+} from "../artifacts/store.js";
 import { UpstreamNotFoundError, type UpstreamMcpRegistry } from "../mcp/upstream.js";
 import type { CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
 import type { JobHandler } from "./worker.js";
+
+export interface ArtifactOffloadOptions {
+  store: ArtifactStore;
+  maxInlineChars: number;
+}
 
 export class NonRetryableJobError extends Error {
   readonly retryable = false;
@@ -24,13 +34,81 @@ function extractMcpErrorText(content: unknown): string {
   return parts.length > 0 ? parts.join("\n") : "Upstream MCP tool returned an error";
 }
 
+function buildTruncatedCallToolResult(
+  result: CallToolResult,
+  maxInlineChars: number,
+  artifactUri: string,
+  savedBytes: number,
+): Record<string, unknown> {
+  const blocks = Array.isArray(result.content) ? result.content : [];
+  const textBlocksCount = blocks.filter(
+    (b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string",
+  ).length;
+
+  let totalOriginal = 0;
+  let totalKept = 0;
+  let totalOmitted = 0;
+
+  if (textBlocksCount > 0) {
+    const perBlockBudget = Math.max(20, Math.floor(maxInlineChars / textBlocksCount));
+    const truncatedContent = blocks.map((block) => {
+      if (
+        block &&
+        typeof block === "object" &&
+        block.type === "text" &&
+        typeof block.text === "string"
+      ) {
+        const res = truncateHeadTail6040(block.text, perBlockBudget, artifactUri);
+        totalOriginal += res.originalChars;
+        totalKept += res.keptChars;
+        totalOmitted += res.omittedChars;
+        return { ...block, text: res.text };
+      }
+      return block;
+    });
+
+    return {
+      ...result,
+      content: truncatedContent,
+      _meta: {
+        ...(result._meta ?? {}),
+        truncated: true,
+        artifactUri,
+        originalChars: totalOriginal,
+        keptChars: totalKept,
+        omittedChars: totalOmitted,
+        savedBytes,
+      },
+    };
+  }
+
+  const fallbackText = truncateHeadTail6040(
+    JSON.stringify(result),
+    maxInlineChars,
+    artifactUri,
+  );
+  return {
+    content: [{ type: "text", text: fallbackText.text }],
+    _meta: {
+      ...(result._meta ?? {}),
+      truncated: true,
+      artifactUri,
+      originalChars: fallbackText.originalChars,
+      keptChars: fallbackText.keptChars,
+      omittedChars: fallbackText.omittedChars,
+      savedBytes,
+    },
+  };
+}
+
 /**
  * Create a JobWorker handler that dispatches jobs to registered upstream MCP servers,
- * optionally guarded by per-server circuit breakers.
+ * optionally guarded by per-server circuit breakers and 60/40 oversized output offloading.
  */
 export function createMcpJobHandler(
   registry: Pick<UpstreamMcpRegistry, "callTool" | "listServerNames">,
   circuitBreakers?: CircuitBreakerRegistry,
+  artifactOptions?: ArtifactOffloadOptions,
 ): JobHandler {
   return async (job, { signal }) => {
     if (!registry.listServerNames().includes(job.serverName)) {
@@ -56,8 +134,28 @@ export function createMcpJobHandler(
         throw new NonRetryableJobError(extractMcpErrorText(result.content));
       }
 
+      const rawResultJson = JSON.stringify(result);
+      if (artifactOptions && rawResultJson.length > artifactOptions.maxInlineChars) {
+        const saved = await artifactOptions.store.save({
+          tenantId: job.tenantId,
+          jobId: job.id,
+          content: rawResultJson,
+        });
+        const truncatedResult = buildTruncatedCallToolResult(
+          result,
+          artifactOptions.maxInlineChars,
+          saved.artifactUri,
+          saved.bytes,
+        );
+        return {
+          resultJson: JSON.stringify(truncatedResult),
+          artifactUri: saved.artifactUri,
+        };
+      }
+
       return {
-        resultJson: JSON.stringify(result),
+        resultJson: rawResultJson,
+        artifactUri: null,
       };
     } catch (err) {
       if (err instanceof UpstreamNotFoundError) {

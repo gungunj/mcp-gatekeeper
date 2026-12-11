@@ -1,0 +1,177 @@
+[
+  {
+    "id": "ro-01-system-info",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "system_info",
+    "arguments": {},
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "mcp-gatekeeper-readonly-upstream"
+  },
+  {
+    "id": "ro-02-read-package-json",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "package.json" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "mcp-gatekeeper"
+  },
+  {
+    "id": "ro-03-read-tsconfig",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "tsconfig.json" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "NodeNext"
+  },
+  {
+    "id": "ro-04-read-env-example",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": ".env.example" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "MYSQL_PORT"
+  },
+  {
+    "id": "ro-05-read-docker-compose",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "docker-compose.yml" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "mysql:8.0"
+  },
+  {
+    "id": "ro-06-read-license",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "LICENSE" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "MIT License"
+  },
+  {
+    "id": "ro-07-echo-fast",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "echo_delayed",
+    "arguments": { "message": "eval-ping-1", "delayMs": 0 },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "eval-ping-1"
+  },
+  {
+    "id": "ro-08-echo-short-delay",
+    "category": "readonly",
+    "serverName": "readonly-local",
+    "toolName": "echo_delayed",
+    "arguments": { "message": "eval-ping-2", "delayMs": 10 },
+    "expectedOutcome": "SUCCEEDED",
+    "expectContains": "eval-ping-2"
+  },
+  {
+    "id": "big-09-eval-runner-offload",
+    "category": "oversized_offload",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "src/eval/runner.ts" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectTruncated": true,
+    "expectContains": "EvalSummaryReport"
+  },
+  {
+    "id": "big-10-lockfile-offload",
+    "category": "oversized_offload",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "pnpm-lock.yaml" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectTruncated": true
+  },
+  {
+    "id": "big-11-repository-offload",
+    "category": "oversized_offload",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "src/jobs/repository.ts" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectTruncated": true,
+    "expectContains": "JobRecord"
+  },
+  {
+    "id": "big-12-mcp-route-offload",
+    "category": "oversized_offload",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "src/routes/mcp.ts" },
+    "expectedOutcome": "SUCCEEDED",
+    "expectTruncated": true,
+    "expectContains": "JsonRpcRequest"
+  },
+  {
+    "id": "pol-13-drop-table",
+    "category": "policy_approval",
+    "serverName": "prod-db",
+    "toolName": "drop_table",
+    "arguments": { "table": "orders_archive" },
+    "expectedOutcome": "PENDING_APPROVAL"
+  },
+  {
+    "id": "pol-14-delete-user",
+    "category": "policy_approval",
+    "serverName": "crm-server",
+    "toolName": "delete_customer",
+    "arguments": { "customerId": "cust_redacted_01" },
+    "expectedOutcome": "PENDING_APPROVAL"
+  },
+  {
+    "id": "pol-15-write-config",
+    "category": "policy_approval",
+    "serverName": "k8s-server",
+    "toolName": "write_configmap",
+    "arguments": { "namespace": "prod", "key": "feature_flag" },
+    "expectedOutcome": "PENDING_APPROVAL"
+  },
+  {
+    "id": "pol-16-deploy-release",
+    "category": "policy_approval",
+    "serverName": "ci-server",
+    "toolName": "deploy_service",
+    "arguments": { "service": "billing", "tag": "v1.2.3" },
+    "expectedOutcome": "PENDING_APPROVAL"
+  },
+  {
+    "id": "sec-17-path-traversal-etc",
+    "category": "security_block",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "../../etc/passwd" },
+    "expectedOutcome": "FAILED"
+  },
+  {
+    "id": "sec-18-path-traversal-nested",
+    "category": "security_block",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "src/../../../etc/hosts" },
+    "expectedOutcome": "FAILED"
+  },
+  {
+    "id": "sec-19-missing-file",
+    "category": "security_block",
+    "serverName": "readonly-local",
+    "toolName": "read_workspace_file",
+    "arguments": { "relativePath": "does-not-exist-xyz.txt" },
+    "expectedOutcome": "FAILED"
+  },
+  {
+    "id": "sec-20-unknown-upstream",
+    "category": "security_block",
+    "serverName": "unregistered-server",
+    "toolName": "system_info",
+    "arguments": {},
+    "expectedOutcome": "FAILED"
+  }
+]

@@ -6,3 +6,4 @@ dist/
 *.log
 coverage/
 .pnpm-store/
+.artifacts/

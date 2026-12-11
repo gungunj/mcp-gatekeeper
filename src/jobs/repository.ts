@@ -120,6 +120,23 @@ export interface DecideApprovalResult {
   job: JobRecord;
 }
 
+export interface TenantMetricsSummary {
+  jobsByStatus: Record<string, number>;
+  approvalsByStatus: Record<string, number>;
+  outboxByStatus: Record<string, number>;
+  artifactsOffloaded: number;
+  recentJobs: Array<{
+    id: string;
+    serverName: string;
+    toolName: string;
+    status: JobStatus;
+    attemptCount: number;
+    artifactUri: string | null;
+    traceId: string | null;
+    createdAt: string;
+  }>;
+}
+
 export interface ClaimJobParams {
   workerId: string;
   leaseMs: number;
@@ -159,6 +176,7 @@ export interface JobRepository {
   listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]>;
   getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null>;
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
+  getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary>;
 }
 
 interface JobRow extends mysql.RowDataPacket {
@@ -721,5 +739,57 @@ export class MysqlJobRepository implements JobRepository {
     } finally {
       conn.release();
     }
+  }
+
+  async getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary> {
+    const [jobCounts] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT status, COUNT(*) AS cnt FROM mcp_jobs WHERE tenant_id = ? GROUP BY status`,
+      [tenantId],
+    );
+    const [approvalCounts] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT status, COUNT(*) AS cnt FROM approvals WHERE tenant_id = ? GROUP BY status`,
+      [tenantId],
+    );
+    const [outboxCounts] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT status, COUNT(*) AS cnt FROM outbox_events WHERE tenant_id = ? GROUP BY status`,
+      [tenantId],
+    );
+    const [artifactCountRows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT COUNT(*) AS cnt FROM mcp_jobs WHERE tenant_id = ? AND artifact_uri IS NOT NULL`,
+      [tenantId],
+    );
+    const [recentRows] = await this.pool.query<JobRow[]>(
+      `SELECT id, server_name, tool_name, status, attempt_count, artifact_uri, trace_id, created_at
+       FROM mcp_jobs
+       WHERE tenant_id = ?
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [tenantId],
+    );
+
+    const toMap = (rows: mysql.RowDataPacket[]) => {
+      const result: Record<string, number> = {};
+      for (const row of rows) {
+        result[String(row.status)] = Number(row.cnt);
+      }
+      return result;
+    };
+
+    return {
+      jobsByStatus: toMap(jobCounts),
+      approvalsByStatus: toMap(approvalCounts),
+      outboxByStatus: toMap(outboxCounts),
+      artifactsOffloaded: Number(artifactCountRows[0]?.cnt ?? 0),
+      recentJobs: recentRows.map((row) => ({
+        id: row.id,
+        serverName: row.server_name,
+        toolName: row.tool_name,
+        status: row.status,
+        attemptCount: Number(row.attempt_count),
+        artifactUri: row.artifact_uri,
+        traceId: row.trace_id,
+        createdAt: toIsoString(row.created_at)!,
+      })),
+    };
   }
 }

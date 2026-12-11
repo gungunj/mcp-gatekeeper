@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import type { ArtifactStore } from "./artifacts/store.js";
 import type { JwtAuthService } from "./auth/jwt.js";
 import type { DependencyCheckResult } from "./db/mysql.js";
 import type { JobRepository } from "./jobs/repository.js";
@@ -6,10 +7,14 @@ import type { UpstreamMcpRegistry } from "./mcp/upstream.js";
 import { registerTraceHooks } from "./observability/trace.js";
 import type { ToolPolicyEngine } from "./policy/tool-policy.js";
 import type { RateLimiter } from "./ratelimit/token-bucket.js";
+import type { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
+import { registerArtifactRoutes } from "./routes/artifacts.js";
 import { registerAuthRoutes } from "./routes/auth.js";
+import { registerDashboardRoute } from "./routes/dashboard.js";
 import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
+import { registerMetricsRoutes } from "./routes/metrics.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
 export interface HealthDependencies {
@@ -24,6 +29,8 @@ export interface AppDependencies extends HealthDependencies {
   upstreamRegistry?: UpstreamMcpRegistry;
   policyEngine?: ToolPolicyEngine;
   rateLimiter?: RateLimiter;
+  artifactStore?: ArtifactStore;
+  circuitBreakers?: CircuitBreakerRegistry;
 }
 
 /**
@@ -69,6 +76,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deps.rateLimiter,
     );
     registerApprovalRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
+    registerMetricsRoutes(app, {
+      authService: deps.authService,
+      jobRepository: deps.jobRepository,
+      circuitBreakers: deps.circuitBreakers,
+      upstreamRegistry: deps.upstreamRegistry,
+    });
   }
 
   if (deps.upstreamRegistry) {
@@ -86,6 +99,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       rateLimiter: deps.rateLimiter,
     });
   }
+
+  if (deps.artifactStore) {
+    if (!deps.authService) {
+      throw new Error("authService is required when artifactStore routes are enabled");
+    }
+    registerArtifactRoutes(app, deps.artifactStore, deps.authService);
+  }
+
+  registerDashboardRoute(app);
 
   return app;
 }

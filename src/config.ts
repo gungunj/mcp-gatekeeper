@@ -55,6 +55,10 @@ export interface AppConfig {
     failureThreshold: number;
     resetTimeoutMs: number;
   };
+  artifact: {
+    dir: string;
+    maxInlineChars: number;
+  };
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -127,6 +131,10 @@ export function loadConfig(): AppConfig {
     circuitBreaker: {
       failureThreshold: parseIntEnv("CB_FAILURE_THRESHOLD", 5),
       resetTimeoutMs: parseIntEnv("CB_RESET_TIMEOUT_MS", 30_000),
+    },
+    artifact: {
+      dir: process.env.ARTIFACT_DIR?.trim() || ".artifacts",
+      maxInlineChars: parseIntEnv("ARTIFACT_MAX_INLINE_CHARS", 4_000),
     },
   };
 }

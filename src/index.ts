@@ -1,4 +1,5 @@
 import { buildApp } from "./app.js";
+import { LocalFileArtifactStore } from "./artifacts/store.js";
 import { JwtAuthService } from "./auth/jwt.js";
 import { RedisTokenRevocationStore } from "./auth/revocation.js";
 import { loadConfig } from "./config.js";
@@ -27,6 +28,7 @@ async function main(): Promise<void> {
   const wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
   const upstreamRegistry = new UpstreamMcpRegistry([createBuiltinReadonlyServerConfig()]);
   const policyEngine = new ToolPolicyEngine();
+  const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
   const circuitBreakers = new CircuitBreakerRegistry({
     failureThreshold: config.circuitBreaker.failureThreshold,
     resetTimeoutMs: config.circuitBreaker.resetTimeoutMs,
@@ -46,7 +48,10 @@ async function main(): Promise<void> {
 
   const worker = new JobWorker({
     repository: jobRepository,
-    handler: createMcpJobHandler(upstreamRegistry, circuitBreakers),
+    handler: createMcpJobHandler(upstreamRegistry, circuitBreakers, {
+      store: artifactStore,
+      maxInlineChars: config.artifact.maxInlineChars,
+    }),
     wakeupSubscriber: new RedisJobWakeupSubscriber(config.redisUrl),
   });
 
@@ -59,6 +64,8 @@ async function main(): Promise<void> {
     upstreamRegistry,
     policyEngine,
     rateLimiter,
+    artifactStore,
+    circuitBreakers,
   });
 
   let shuttingDown = false;
