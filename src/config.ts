@@ -13,6 +13,18 @@ export interface AppConfig {
     allowPublicKeyRetrieval: boolean;
   };
   redisUrl: string;
+  auth: {
+    jwtSecret: string;
+    jwtIssuer: string;
+    accessTokenTtlSec: number;
+    refreshTokenTtlSec: number;
+    /**
+     * Bootstrap credential required by `POST /api/auth/token` so that clients
+     * cannot mint access tokens for arbitrary tenant ids (which would defeat
+     * tenant isolation). Dev-only default; always override in production.
+     */
+    tokenIssueApiKey: string;
+  };
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -57,5 +69,13 @@ export function loadConfig(): AppConfig {
       ),
     },
     redisUrl: process.env.REDIS_URL || "redis://127.0.0.1:6379",
+    auth: {
+      jwtSecret: process.env.JWT_SECRET || "mcp-gatekeeper-dev-secret-change-in-prod-32b",
+      jwtIssuer: process.env.JWT_ISSUER || "mcp-gatekeeper",
+      accessTokenTtlSec: parseIntEnv("JWT_ACCESS_TTL_SEC", 900),
+      refreshTokenTtlSec: parseIntEnv("JWT_REFRESH_TTL_SEC", 604_800),
+      tokenIssueApiKey:
+        process.env.AUTH_TOKEN_ISSUE_API_KEY || "dev-bootstrap-key-change-me",
+    },
   };
 }

@@ -1,4 +1,6 @@
 import { buildApp } from "./app.js";
+import { JwtAuthService } from "./auth/jwt.js";
+import { RedisTokenRevocationStore } from "./auth/revocation.js";
 import { loadConfig } from "./config.js";
 import { createMysqlPool, pingMysql } from "./db/mysql.js";
 import { createRedisClient, pingRedis } from "./db/redis.js";
@@ -9,12 +11,15 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const mysqlPool = createMysqlPool(config.mysql);
   const redisClient = createRedisClient(config.redisUrl);
+  const revocationStore = new RedisTokenRevocationStore(redisClient);
+  const authService = new JwtAuthService(config.auth, revocationStore);
   const jobRepository = new MysqlJobRepository(mysqlPool);
   const wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
 
   const app = buildApp({
     pingMysql: () => pingMysql(mysqlPool),
     pingRedis: () => pingRedis(redisClient),
+    authService,
     jobRepository,
     wakeupNotifier,
   });

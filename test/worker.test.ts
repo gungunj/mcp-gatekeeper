@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildApp } from "../src/app.js";
+import { JwtAuthService } from "../src/auth/jwt.js";
+import { RedisTokenRevocationStore } from "../src/auth/revocation.js";
 import { loadConfig } from "../src/config.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { createMysqlPool, pingMysql } from "../src/db/mysql.js";
@@ -228,13 +230,20 @@ test("Redis Pub/Sub wakes an idle JobWorker immediately upon POST /api/jobs", as
 
   const notifier = new RedisJobWakeupNotifier(redisClient, channel);
   const subscriber = new RedisJobWakeupSubscriber(config.redisUrl, channel);
+  const authService = new JwtAuthService(
+    config.auth,
+    new RedisTokenRevocationStore(redisClient, "mcp_gatekeeper:test:worker_revoked:"),
+  );
 
   const app = buildApp({
     pingMysql: () => pingMysql(mysqlPool),
     pingRedis: () => pingRedis(redisClient),
+    authService,
     jobRepository,
     wakeupNotifier: notifier,
   });
+
+  const pair = await authService.issueTokenPair({ tenantId, subject: "worker-test-agent" });
 
   let completedResolver: ((jobId: string) => void) | null = null;
   const completedPromise = new Promise<string>((resolve) => {
@@ -267,7 +276,7 @@ test("Redis Pub/Sub wakes an idle JobWorker immediately upon POST /api/jobs", as
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      authorization: `Bearer ${pair.accessToken}`,
       "idempotency-key": "redis-wake-1",
     },
     payload: {

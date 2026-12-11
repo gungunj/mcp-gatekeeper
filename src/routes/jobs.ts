@@ -1,4 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { JwtAuthService } from "../auth/jwt.js";
+import { createRequireAuthPreHandler } from "../auth/middleware.js";
 import {
   IdempotencyConflictError,
   type CreateJobInput,
@@ -17,17 +19,6 @@ function readSingleHeader(request: FastifyRequest, name: string): string | null 
     return trimmed.length > 0 ? trimmed : null;
   }
   return null;
-}
-
-/**
- * M1 tenant extraction boundary. M2 will replace this with verified JWT claims.
- */
-function extractTenantId(request: FastifyRequest): string | null {
-  const tenantId = readSingleHeader(request, "x-tenant-id");
-  if (!tenantId || tenantId.length > 64) {
-    return null;
-  }
-  return tenantId;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -144,16 +135,13 @@ function parseCreateJobBody(
 export function registerJobRoutes(
   app: FastifyInstance,
   jobRepository: JobRepository,
+  authService: JwtAuthService,
   wakeupNotifier?: JobWakeupNotifier,
 ): void {
-  app.post("/api/jobs", async (request, reply) => {
-    const tenantId = extractTenantId(request);
-    if (!tenantId) {
-      return reply.code(400).send({
-        error: "INVALID_TENANT",
-        message: "X-Tenant-Id header is required and must be <= 64 chars",
-      });
-    }
+  const requireAuth = createRequireAuthPreHandler(authService);
+
+  app.post("/api/jobs", { preHandler: requireAuth }, async (request, reply) => {
+    const tenantId = request.auth!.tenantId;
 
     const parsed = parseCreateJobBody(request, tenantId);
     if (!parsed.ok) {
@@ -181,31 +169,29 @@ export function registerJobRoutes(
     }
   });
 
-  app.get<{ Params: { id: string } }>("/api/jobs/:id", async (request, reply) => {
-    const tenantId = extractTenantId(request);
-    if (!tenantId) {
-      return reply.code(400).send({
-        error: "INVALID_TENANT",
-        message: "X-Tenant-Id header is required and must be <= 64 chars",
-      });
-    }
+  app.get<{ Params: { id: string } }>(
+    "/api/jobs/:id",
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const tenantId = request.auth!.tenantId;
 
-    const jobId = request.params.id?.trim();
-    if (!jobId || jobId.length > 36) {
-      return reply.code(400).send({
-        error: "VALIDATION_ERROR",
-        message: "Invalid job id",
-      });
-    }
+      const jobId = request.params.id?.trim();
+      if (!jobId || jobId.length > 36) {
+        return reply.code(400).send({
+          error: "VALIDATION_ERROR",
+          message: "Invalid job id",
+        });
+      }
 
-    const record = await jobRepository.getById(tenantId, jobId);
-    if (!record) {
-      return reply.code(404).send({
-        error: "JOB_NOT_FOUND",
-        message: `Job "${jobId}" not found`,
-      });
-    }
+      const record = await jobRepository.getById(tenantId, jobId);
+      if (!record) {
+        return reply.code(404).send({
+          error: "JOB_NOT_FOUND",
+          message: `Job "${jobId}" not found`,
+        });
+      }
 
-    return reply.code(200).send(record);
-  });
+      return reply.code(200).send(record);
+    },
+  );
 }

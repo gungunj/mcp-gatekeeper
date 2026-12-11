@@ -2,13 +2,21 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { buildApp } from "../src/app.js";
+import { JwtAuthService } from "../src/auth/jwt.js";
+import { RedisTokenRevocationStore } from "../src/auth/revocation.js";
 import { loadConfig } from "../src/config.js";
-import { createMysqlPool, pingMysql } from "../src/db/mysql.js";
 import { runMigrations } from "../src/db/migrate.js";
+import { createMysqlPool, pingMysql } from "../src/db/mysql.js";
+import { createRedisClient, pingRedis } from "../src/db/redis.js";
 import { MysqlJobRepository } from "../src/jobs/repository.js";
 
 const config = loadConfig();
 const mysqlPool = createMysqlPool(config.mysql);
+const redisClient = createRedisClient(config.redisUrl);
+const authService = new JwtAuthService(
+  config.auth,
+  new RedisTokenRevocationStore(redisClient, "mcp_gatekeeper:test:jobs_revoked:"),
+);
 const jobRepository = new MysqlJobRepository(mysqlPool);
 
 test.before(async () => {
@@ -17,14 +25,25 @@ test.before(async () => {
 
 test.after(async () => {
   await mysqlPool.end();
+  if (redisClient.status !== "end") {
+    await redisClient.quit().catch(() => {
+      redisClient.disconnect();
+    });
+  }
 });
 
 function createTestApp() {
   return buildApp({
     pingMysql: () => pingMysql(mysqlPool),
-    pingRedis: async () => ({ ok: true, latencyMs: 1 }),
+    pingRedis: () => pingRedis(redisClient),
+    authService,
     jobRepository,
   });
+}
+
+async function authHeaderFor(tenantId: string): Promise<Record<string, string>> {
+  const pair = await authService.issueTokenPair({ tenantId, subject: "test-agent" });
+  return { authorization: `Bearer ${pair.accessToken}` };
 }
 
 async function cleanupTenant(tenantId: string): Promise<void> {
@@ -35,6 +54,7 @@ async function cleanupTenant(tenantId: string): Promise<void> {
 test("POST /api/jobs creates a QUEUED job and GET /api/jobs/:id retrieves it", async (t) => {
   const tenantId = `tenant-${randomUUID().slice(0, 8)}`;
   const app = createTestApp();
+  const auth = await authHeaderFor(tenantId);
   t.after(async () => {
     await app.close();
     await cleanupTenant(tenantId);
@@ -44,7 +64,7 @@ test("POST /api/jobs creates a QUEUED job and GET /api/jobs/:id retrieves it", a
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      ...auth,
       "idempotency-key": "req-001",
       "x-trace-id": "trace-abc",
     },
@@ -67,7 +87,7 @@ test("POST /api/jobs creates a QUEUED job and GET /api/jobs/:id retrieves it", a
   const getRes = await app.inject({
     method: "GET",
     url: `/api/jobs/${createdBody.job.id}`,
-    headers: { "x-tenant-id": tenantId },
+    headers: auth,
   });
 
   assert.equal(getRes.statusCode, 200);
@@ -79,6 +99,7 @@ test("POST /api/jobs creates a QUEUED job and GET /api/jobs/:id retrieves it", a
 test("POST /api/jobs is idempotent for same key + equivalent payload and returns 409 on payload diff", async (t) => {
   const tenantId = `tenant-${randomUUID().slice(0, 8)}`;
   const app = createTestApp();
+  const auth = await authHeaderFor(tenantId);
   t.after(async () => {
     await app.close();
     await cleanupTenant(tenantId);
@@ -88,7 +109,7 @@ test("POST /api/jobs is idempotent for same key + equivalent payload and returns
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      ...auth,
       "idempotency-key": "req-dup-001",
     },
     payload: {
@@ -105,7 +126,7 @@ test("POST /api/jobs is idempotent for same key + equivalent payload and returns
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      ...auth,
       "idempotency-key": "req-dup-001",
     },
     payload: {
@@ -124,7 +145,7 @@ test("POST /api/jobs is idempotent for same key + equivalent payload and returns
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      ...auth,
       "idempotency-key": "req-dup-001",
     },
     payload: {
@@ -142,6 +163,7 @@ test("POST /api/jobs is idempotent for same key + equivalent payload and returns
 test("POST /api/jobs handles concurrent identical submissions with exactly one created row", async (t) => {
   const tenantId = `tenant-${randomUUID().slice(0, 8)}`;
   const app = createTestApp();
+  const auth = await authHeaderFor(tenantId);
   t.after(async () => {
     await app.close();
     await cleanupTenant(tenantId);
@@ -153,7 +175,7 @@ test("POST /api/jobs handles concurrent identical submissions with exactly one c
         method: "POST",
         url: "/api/jobs",
         headers: {
-          "x-tenant-id": tenantId,
+          ...auth,
           "idempotency-key": "req-concurrent-001",
         },
         payload: {
@@ -175,6 +197,7 @@ test("POST /api/jobs handles concurrent identical submissions with exactly one c
 test("POST /api/jobs with requireApproval=true creates PENDING_APPROVAL job and PENDING approval atomically", async (t) => {
   const tenantId = `tenant-${randomUUID().slice(0, 8)}`;
   const app = createTestApp();
+  const auth = await authHeaderFor(tenantId);
   t.after(async () => {
     await app.close();
     await cleanupTenant(tenantId);
@@ -184,7 +207,7 @@ test("POST /api/jobs with requireApproval=true creates PENDING_APPROVAL job and 
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantId,
+      ...auth,
       "idempotency-key": "req-approval-001",
     },
     payload: {
@@ -211,6 +234,8 @@ test("Tenant isolation prevents cross-tenant job reads and scopes idempotency ke
   const tenantA = `tenant-a-${randomUUID().slice(0, 8)}`;
   const tenantB = `tenant-b-${randomUUID().slice(0, 8)}`;
   const app = createTestApp();
+  const authA = await authHeaderFor(tenantA);
+  const authB = await authHeaderFor(tenantB);
   t.after(async () => {
     await app.close();
     await cleanupTenant(tenantA);
@@ -221,7 +246,7 @@ test("Tenant isolation prevents cross-tenant job reads and scopes idempotency ke
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantA,
+      ...authA,
       "idempotency-key": "shared-key",
     },
     payload: {
@@ -237,7 +262,7 @@ test("Tenant isolation prevents cross-tenant job reads and scopes idempotency ke
   const crossRead = await app.inject({
     method: "GET",
     url: `/api/jobs/${jobAId}`,
-    headers: { "x-tenant-id": tenantB },
+    headers: authB,
   });
   assert.equal(crossRead.statusCode, 404);
 
@@ -246,7 +271,7 @@ test("Tenant isolation prevents cross-tenant job reads and scopes idempotency ke
     method: "POST",
     url: "/api/jobs",
     headers: {
-      "x-tenant-id": tenantB,
+      ...authB,
       "idempotency-key": "shared-key",
     },
     payload: {
@@ -259,22 +284,23 @@ test("Tenant isolation prevents cross-tenant job reads and scopes idempotency ke
   assert.notEqual(resB.json().job.id, jobAId);
 });
 
-test("POST /api/jobs validates required headers and body fields", async (t) => {
+test("POST /api/jobs rejects unauthenticated requests with 401 and invalid bodies with 400", async (t) => {
   const app = createTestApp();
+  const auth = await authHeaderFor("t1");
   t.after(() => app.close());
 
-  const missingTenant = await app.inject({
+  const missingAuth = await app.inject({
     method: "POST",
     url: "/api/jobs",
     headers: { "idempotency-key": "k1" },
     payload: { serverName: "s", toolName: "t" },
   });
-  assert.equal(missingTenant.statusCode, 400);
+  assert.equal(missingAuth.statusCode, 401);
 
   const missingKey = await app.inject({
     method: "POST",
     url: "/api/jobs",
-    headers: { "x-tenant-id": "t1" },
+    headers: auth,
     payload: { serverName: "s", toolName: "t" },
   });
   assert.equal(missingKey.statusCode, 400);
@@ -282,7 +308,7 @@ test("POST /api/jobs validates required headers and body fields", async (t) => {
   const invalidArgs = await app.inject({
     method: "POST",
     url: "/api/jobs",
-    headers: { "x-tenant-id": "t1", "idempotency-key": "k1" },
+    headers: { ...auth, "idempotency-key": "k1" },
     payload: { serverName: "s", toolName: "t", arguments: ["not-an-object"] },
   });
   assert.equal(invalidArgs.statusCode, 400);
