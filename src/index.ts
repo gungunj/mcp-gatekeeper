@@ -2,15 +2,18 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createMysqlPool, pingMysql } from "./db/mysql.js";
 import { createRedisClient, pingRedis } from "./db/redis.js";
+import { MysqlJobRepository } from "./jobs/repository.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const mysqlPool = createMysqlPool(config.mysql);
   const redisClient = createRedisClient(config.redisUrl);
+  const jobRepository = new MysqlJobRepository(mysqlPool);
 
   const app = buildApp({
     pingMysql: () => pingMysql(mysqlPool),
     pingRedis: () => pingRedis(redisClient),
+    jobRepository,
   });
 
   let shuttingDown = false;

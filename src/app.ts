@@ -1,15 +1,21 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import type { DependencyCheckResult } from "./db/mysql.js";
+import type { JobRepository } from "./jobs/repository.js";
+import { registerJobRoutes } from "./routes/jobs.js";
 
 export interface HealthDependencies {
   pingMysql: () => Promise<DependencyCheckResult>;
   pingRedis: () => Promise<DependencyCheckResult>;
 }
 
+export interface AppDependencies extends HealthDependencies {
+  jobRepository?: JobRepository;
+}
+
 /**
- * Build the Fastify application instance with injected dependency probes.
+ * Build the Fastify application instance with injected dependencies.
  */
-export function buildApp(deps: HealthDependencies): FastifyInstance {
+export function buildApp(deps: AppDependencies): FastifyInstance {
   const app = Fastify({ logger: true });
 
   app.get("/health", async (_request, reply) => {
@@ -31,6 +37,10 @@ export function buildApp(deps: HealthDependencies): FastifyInstance {
       timestamp: new Date().toISOString(),
     });
   });
+
+  if (deps.jobRepository) {
+    registerJobRoutes(app, deps.jobRepository);
+  }
 
   return app;
 }
