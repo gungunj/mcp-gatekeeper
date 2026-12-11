@@ -10,6 +10,7 @@ export interface AppConfig {
     password: string;
     database: string;
     connectionLimit: number;
+    allowPublicKeyRetrieval: boolean;
   };
   redisUrl: string;
 }
@@ -24,20 +25,36 @@ function parseIntEnv(name: string, fallback: number): number {
   return parsed;
 }
 
+function parseBoolEnv(name: string, fallback: boolean): boolean {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`Invalid boolean for ${name}: ${raw}`);
+}
+
 /**
  * Load runtime configuration from environment variables with local dev defaults.
  */
 export function loadConfig(): AppConfig {
+  const mysqlHost = process.env.MYSQL_HOST || "127.0.0.1";
+  const isLocalMysql =
+    mysqlHost === "127.0.0.1" || mysqlHost === "localhost" || mysqlHost === "::1";
+
   return {
     port: parseIntEnv("PORT", 3000),
     host: process.env.HOST || "127.0.0.1",
     mysql: {
-      host: process.env.MYSQL_HOST || "127.0.0.1",
+      host: mysqlHost,
       port: parseIntEnv("MYSQL_PORT", 3306),
       user: process.env.MYSQL_USER || "gatekeeper",
       password: process.env.MYSQL_PASSWORD || "gatekeeper_dev",
       database: process.env.MYSQL_DATABASE || "mcp_gatekeeper",
       connectionLimit: parseIntEnv("MYSQL_CONNECTION_LIMIT", 10),
+      allowPublicKeyRetrieval: parseBoolEnv(
+        "MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL",
+        isLocalMysql,
+      ),
     },
     redisUrl: process.env.REDIS_URL || "redis://127.0.0.1:6379",
   };

@@ -18,6 +18,7 @@ export function createMysqlPool(config: AppConfig["mysql"]): mysql.Pool {
     password: config.password,
     database: config.database,
     connectionLimit: config.connectionLimit,
+    allowPublicKeyRetrieval: config.allowPublicKeyRetrieval,
     waitForConnections: true,
     queueLimit: 50,
     connectTimeout: 5000,
