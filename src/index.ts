@@ -3,17 +3,20 @@ import { loadConfig } from "./config.js";
 import { createMysqlPool, pingMysql } from "./db/mysql.js";
 import { createRedisClient, pingRedis } from "./db/redis.js";
 import { MysqlJobRepository } from "./jobs/repository.js";
+import { RedisJobWakeupNotifier } from "./worker/wakeup.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const mysqlPool = createMysqlPool(config.mysql);
   const redisClient = createRedisClient(config.redisUrl);
   const jobRepository = new MysqlJobRepository(mysqlPool);
+  const wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
 
   const app = buildApp({
     pingMysql: () => pingMysql(mysqlPool),
     pingRedis: () => pingRedis(redisClient),
     jobRepository,
+    wakeupNotifier,
   });
 
   let shuttingDown = false;

@@ -90,9 +90,42 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
+export interface ClaimJobParams {
+  workerId: string;
+  leaseMs: number;
+  tenantId?: string;
+}
+
+export interface RenewLeaseParams {
+  jobId: string;
+  fenceToken: number;
+  leaseMs: number;
+}
+
+export interface CompleteJobParams {
+  jobId: string;
+  fenceToken: number;
+  resultJson: string;
+  artifactUri?: string | null;
+}
+
+export interface FailJobParams {
+  jobId: string;
+  fenceToken: number;
+  errorMessage: string;
+  retryable?: boolean;
+  retryDelayMs?: number;
+}
+
+export type FailJobOutcome = "REQUEUED" | "FAILED" | "STALE";
+
 export interface JobRepository {
   createIdempotent(input: CreateJobInput): Promise<CreateJobResult>;
   getById(tenantId: string, jobId: string): Promise<JobWithApproval | null>;
+  claimNextJob(params: ClaimJobParams): Promise<JobRecord | null>;
+  renewLease(params: RenewLeaseParams): Promise<boolean>;
+  completeJob(params: CompleteJobParams): Promise<boolean>;
+  failJob(params: FailJobParams): Promise<FailJobOutcome>;
 }
 
 interface JobRow extends mysql.RowDataPacket {
@@ -319,6 +352,179 @@ export class MysqlJobRepository implements JobRepository {
       job: mapJobRow(jobRow),
       approval,
     };
+  }
+
+  async claimNextJob(params: ClaimJobParams): Promise<JobRecord | null> {
+    const leaseMicros = Math.max(1, Math.round(params.leaseMs)) * 1000;
+    const conn = await this.pool.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      // Bounded loop so expired jobs that already exhausted max_attempts are dead-lettered cleanly.
+      for (let i = 0; i < 20; i++) {
+        const candidate = await this.selectClaimableRow(conn, params.tenantId);
+        if (!candidate) {
+          await conn.commit();
+          return null;
+        }
+
+        if (candidate.status === "RUNNING" && candidate.attempt_count >= candidate.max_attempts) {
+          await conn.execute(
+            `UPDATE mcp_jobs
+             SET status = 'FAILED',
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 fence_token = fence_token + 1,
+                 error_message = 'Job lease expired after reaching max_attempts'
+             WHERE id = ? AND status = 'RUNNING' AND fence_token = ?`,
+            [candidate.id, candidate.fence_token],
+          );
+          continue;
+        }
+
+        await conn.execute(
+          `UPDATE mcp_jobs
+           SET status = 'RUNNING',
+               lease_owner = ?,
+               lease_expires_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),
+               fence_token = fence_token + 1,
+               attempt_count = attempt_count + 1
+           WHERE id = ?`,
+          [params.workerId, leaseMicros, candidate.id],
+        );
+
+        const [updatedRows] = await conn.query<JobRow[]>(
+          `SELECT * FROM mcp_jobs WHERE id = ? LIMIT 1`,
+          [candidate.id],
+        );
+        await conn.commit();
+
+        const updated = updatedRows[0];
+        return updated ? mapJobRow(updated) : null;
+      }
+
+      await conn.commit();
+      return null;
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async renewLease(params: RenewLeaseParams): Promise<boolean> {
+    const leaseMicros = Math.max(1, Math.round(params.leaseMs)) * 1000;
+    const [result] = await this.pool.execute<mysql.ResultSetHeader>(
+      `UPDATE mcp_jobs
+       SET lease_expires_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND)
+       WHERE id = ? AND status = 'RUNNING' AND fence_token = ?`,
+      [leaseMicros, params.jobId, params.fenceToken],
+    );
+    return result.affectedRows === 1;
+  }
+
+  async completeJob(params: CompleteJobParams): Promise<boolean> {
+    const [result] = await this.pool.execute<mysql.ResultSetHeader>(
+      `UPDATE mcp_jobs
+       SET status = 'SUCCEEDED',
+           result_json = ?,
+           artifact_uri = ?,
+           error_message = NULL,
+           lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE id = ? AND status = 'RUNNING' AND fence_token = ?`,
+      [params.resultJson, params.artifactUri ?? null, params.jobId, params.fenceToken],
+    );
+    return result.affectedRows === 1;
+  }
+
+  async failJob(params: FailJobParams): Promise<FailJobOutcome> {
+    const retryable = params.retryable ?? true;
+    const retryDelayMicros = Math.max(0, Math.round(params.retryDelayMs ?? 1000)) * 1000;
+    const conn = await this.pool.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      const [rows] = await conn.query<JobRow[]>(
+        `SELECT attempt_count, max_attempts
+         FROM mcp_jobs
+         WHERE id = ? AND status = 'RUNNING' AND fence_token = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [params.jobId, params.fenceToken],
+      );
+
+      const row = rows[0];
+      if (!row) {
+        await conn.commit();
+        return "STALE";
+      }
+
+      const shouldRequeue = retryable && row.attempt_count < row.max_attempts;
+      if (shouldRequeue) {
+        await conn.execute(
+          `UPDATE mcp_jobs
+           SET status = 'QUEUED',
+               available_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),
+               error_message = ?,
+               lease_owner = NULL,
+               lease_expires_at = NULL
+           WHERE id = ? AND status = 'RUNNING' AND fence_token = ?`,
+          [retryDelayMicros, params.errorMessage, params.jobId, params.fenceToken],
+        );
+      } else {
+        await conn.execute(
+          `UPDATE mcp_jobs
+           SET status = 'FAILED',
+               error_message = ?,
+               lease_owner = NULL,
+               lease_expires_at = NULL
+           WHERE id = ? AND status = 'RUNNING' AND fence_token = ?`,
+          [params.errorMessage, params.jobId, params.fenceToken],
+        );
+      }
+
+      await conn.commit();
+      return shouldRequeue ? "REQUEUED" : "FAILED";
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  private async selectClaimableRow(
+    conn: mysql.PoolConnection,
+    tenantId?: string,
+  ): Promise<JobRow | null> {
+    const tenantClause = tenantId ? "AND tenant_id = ?" : "";
+    const queryParams = tenantId ? [tenantId] : [];
+
+    // 1. Prefer normal queued jobs (hits idx_claim_queued)
+    const [queuedRows] = await conn.query<JobRow[]>(
+      `SELECT * FROM mcp_jobs
+       WHERE status = 'QUEUED' AND available_at <= NOW(3) ${tenantClause}
+       ORDER BY available_at ASC, id ASC
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED`,
+      queryParams,
+    );
+    if (queuedRows[0]) return queuedRows[0];
+
+    // 2. Recover expired running jobs (hits idx_claim_expired)
+    const [expiredRows] = await conn.query<JobRow[]>(
+      `SELECT * FROM mcp_jobs
+       WHERE status = 'RUNNING' AND lease_expires_at <= NOW(3) ${tenantClause}
+       ORDER BY lease_expires_at ASC, id ASC
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED`,
+      queryParams,
+    );
+    return expiredRows[0] ?? null;
   }
 
   private async getByIdempotencyKey(

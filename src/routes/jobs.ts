@@ -4,6 +4,7 @@ import {
   type CreateJobInput,
   type JobRepository,
 } from "../jobs/repository.js";
+import type { JobWakeupNotifier } from "../worker/wakeup.js";
 
 function readSingleHeader(request: FastifyRequest, name: string): string | null {
   const raw = request.headers[name];
@@ -140,7 +141,11 @@ function parseCreateJobBody(
   };
 }
 
-export function registerJobRoutes(app: FastifyInstance, jobRepository: JobRepository): void {
+export function registerJobRoutes(
+  app: FastifyInstance,
+  jobRepository: JobRepository,
+  wakeupNotifier?: JobWakeupNotifier,
+): void {
   app.post("/api/jobs", async (request, reply) => {
     const tenantId = extractTenantId(request);
     if (!tenantId) {
@@ -160,6 +165,9 @@ export function registerJobRoutes(app: FastifyInstance, jobRepository: JobReposi
 
     try {
       const result = await jobRepository.createIdempotent(parsed.value);
+      if (result.created && result.job.status === "QUEUED" && wakeupNotifier) {
+        await wakeupNotifier.notify(result.job.id);
+      }
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (err) {
       if (err instanceof IdempotencyConflictError) {

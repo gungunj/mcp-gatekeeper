@@ -45,7 +45,7 @@ A headless, API-first runtime security and reliable execution gateway for Model 
 当前版本为 **`v0.1.0`（Foundation Skeleton）**，按里程碑逐步演进（未勾选模块尚未实现，严禁虚标）：
 
 - [x] **M0 · 基础设施与健康探测骨架（`v0.1.0`）**：Fastify + TypeScript ESM 工程、Docker Compose（MySQL 8 + Redis 7）、有界连接池、`/health` 并发依赖探测、`SIGINT`/`SIGTERM` 优雅退出与单元测试。
-- [ ] **M1 · 幂等提交与可强杀断点恢复队列**：`mcp_jobs` / `approvals` DDL（`tenant_id + idempotency_key` 唯一约束）、`FOR UPDATE SKIP LOCKED` 多 Worker 事务领取、Lease Fencing 条件更新与 `ioredis` 任务唤醒。
+- [x] **M1 · 幂等提交与可强杀断点恢复队列**：`mcp_jobs` / `approvals` DDL（`tenant_id + idempotency_key` 唯一约束）、`FOR UPDATE SKIP LOCKED` 多 Worker 事务领取、Lease Fencing 条件更新与 `ioredis` 任务唤醒。
 - [ ] **M2 · MCP Streamable HTTP / SSE 代理与鉴权**：接入真实只读 MCP Server、短等待 SSE Progress 保活与断线续接、JWT 双 Token + Redis 主动吊销、服务端 IDOR 租户隔离校验。
 - [ ] **M3 · Headless 审批闭环与容错治理**：高危工具挂起（冻结总计时器）+ Webhook 触发 + REST 审批恢复、全链路 `trace_id` 透传、Redis+Lua 令牌桶限流、熔断降级与 Transactional Outbox。
 - [ ] **M4 · 60/40 上下文落盘、可观测面板与流量回放 Eval**：超长输出 60% 头 + 40% 尾截断并落盘 Artifact、OTel GenAI / Langfuse 透视、20 条脱敏流量回放 `pass@1 / pass^3` 与 Prompt Cache 降本评测，以及可选 React Gateway Dashboard。

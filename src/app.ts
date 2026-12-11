@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { DependencyCheckResult } from "./db/mysql.js";
 import type { JobRepository } from "./jobs/repository.js";
 import { registerJobRoutes } from "./routes/jobs.js";
+import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
 export interface HealthDependencies {
   pingMysql: () => Promise<DependencyCheckResult>;
@@ -10,6 +11,7 @@ export interface HealthDependencies {
 
 export interface AppDependencies extends HealthDependencies {
   jobRepository?: JobRepository;
+  wakeupNotifier?: JobWakeupNotifier;
 }
 
 /**
@@ -39,7 +41,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   if (deps.jobRepository) {
-    registerJobRoutes(app, deps.jobRepository);
+    registerJobRoutes(app, deps.jobRepository, deps.wakeupNotifier);
   }
 
   return app;
