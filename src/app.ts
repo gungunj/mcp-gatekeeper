@@ -2,8 +2,10 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { JwtAuthService } from "./auth/jwt.js";
 import type { DependencyCheckResult } from "./db/mysql.js";
 import type { JobRepository } from "./jobs/repository.js";
+import type { UpstreamMcpRegistry } from "./mcp/upstream.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerJobRoutes } from "./routes/jobs.js";
+import { registerMcpRoutes } from "./routes/mcp.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
 export interface HealthDependencies {
@@ -15,6 +17,7 @@ export interface AppDependencies extends HealthDependencies {
   authService?: JwtAuthService;
   jobRepository?: JobRepository;
   wakeupNotifier?: JobWakeupNotifier;
+  upstreamRegistry?: UpstreamMcpRegistry;
 }
 
 /**
@@ -52,6 +55,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw new Error("authService is required when jobRepository routes are enabled");
     }
     registerJobRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
+  }
+
+  if (deps.upstreamRegistry) {
+    if (!deps.authService || !deps.jobRepository) {
+      throw new Error(
+        "authService and jobRepository are required when upstreamRegistry MCP routes are enabled",
+      );
+    }
+    registerMcpRoutes(app, {
+      authService: deps.authService,
+      jobRepository: deps.jobRepository,
+      upstreamRegistry: deps.upstreamRegistry,
+      wakeupNotifier: deps.wakeupNotifier,
+    });
   }
 
   return app;

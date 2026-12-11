@@ -35,6 +35,7 @@ async function main(): Promise<void> {
     authService,
     jobRepository,
     wakeupNotifier,
+    upstreamRegistry,
   });
 
   let shuttingDown = false;
