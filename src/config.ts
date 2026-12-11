@@ -1,4 +1,8 @@
 import "dotenv/config";
+import {
+  parseUpstreamServers,
+  type UpstreamServerConfig,
+} from "./mcp/upstream-config.js";
 
 export interface AppConfig {
   port: number;
@@ -13,6 +17,18 @@ export interface AppConfig {
     allowPublicKeyRetrieval: boolean;
   };
   redisUrl: string;
+  mcp: {
+    /** Upstream MCP servers exposed read-only through the `/mcp` proxy. */
+    upstreamServers: UpstreamServerConfig[];
+    /** Inline wait budget before a tools/call turns into an async job id. */
+    shortWaitMs: number;
+    /** Job-status poll interval while waiting inline. */
+    waitPollIntervalMs: number;
+    /** SSE keep-alive comment interval for Streamable HTTP streams. */
+    keepAliveMs: number;
+    /** Upper bound for the `gatekeeper_job_wait` tool. */
+    maxWaitMs: number;
+  };
   auth: {
     jwtSecret: string;
     jwtIssuer: string;
@@ -69,6 +85,13 @@ export function loadConfig(): AppConfig {
       ),
     },
     redisUrl: process.env.REDIS_URL || "redis://127.0.0.1:6379",
+    mcp: {
+      upstreamServers: parseUpstreamServers(process.env.MCP_UPSTREAM_SERVERS),
+      shortWaitMs: parseIntEnv("MCP_SHORT_WAIT_MS", 2_500),
+      waitPollIntervalMs: parseIntEnv("MCP_WAIT_POLL_MS", 100),
+      keepAliveMs: parseIntEnv("MCP_SSE_KEEPALIVE_MS", 15_000),
+      maxWaitMs: parseIntEnv("MCP_MAX_WAIT_MS", 30_000),
+    },
     auth: {
       jwtSecret: process.env.JWT_SECRET || "mcp-gatekeeper-dev-secret-change-in-prod-32b",
       jwtIssuer: process.env.JWT_ISSUER || "mcp-gatekeeper",

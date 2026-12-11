@@ -199,11 +199,16 @@ export class JobWorker {
       if (leaseLost) return;
 
       const message = err instanceof Error ? err.message : String(err);
+      const retryable =
+        err && typeof err === "object" && "retryable" in err && err.retryable === false
+          ? false
+          : true;
+
       await this.repository.failJob({
         jobId: job.id,
         fenceToken: job.fenceToken,
         errorMessage: message,
-        retryable: true,
+        retryable,
         retryDelayMs: this.retryDelayMs,
       });
     } finally {

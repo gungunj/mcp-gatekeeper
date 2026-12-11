@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import type { AppConfig } from "../config.js";
 import type { TokenRevocationStore } from "./revocation.js";
@@ -37,6 +37,7 @@ export class JwtAuthService {
   private readonly issuer: string;
   private readonly accessTokenTtlSec: number;
   private readonly refreshTokenTtlSec: number;
+  private readonly tokenIssueApiKey: Buffer;
 
   constructor(
     config: AppConfig["auth"],
@@ -46,6 +47,24 @@ export class JwtAuthService {
     this.issuer = config.jwtIssuer;
     this.accessTokenTtlSec = config.accessTokenTtlSec;
     this.refreshTokenTtlSec = config.refreshTokenTtlSec;
+    this.tokenIssueApiKey = Buffer.from(config.tokenIssueApiKey, "utf8");
+  }
+
+  /**
+   * Constant-time check of the bootstrap credential required to mint tokens
+   * (`config.auth.tokenIssueApiKey`). Callers must not use a plain `===`
+   * comparison here: that leaks the key through response timing.
+   *
+   * Fails closed when no expected key is configured, and rejects before
+   * `timingSafeEqual` can throw on mismatched buffer lengths (length itself
+   * is not secret, so the early return is safe).
+   */
+  verifyTokenIssueApiKey(candidate: string | null | undefined): boolean {
+    if (this.tokenIssueApiKey.length === 0) return false;
+    if (typeof candidate !== "string" || candidate.length === 0) return false;
+    const provided = Buffer.from(candidate, "utf8");
+    if (provided.length !== this.tokenIssueApiKey.length) return false;
+    return timingSafeEqual(provided, this.tokenIssueApiKey);
   }
 
   async issueTokenPair(params: { tenantId: string; subject: string }): Promise<TokenPair> {
@@ -116,11 +135,21 @@ export class JwtAuthService {
   }
 
   /**
-   * Rotate a refresh token: verify it, revoke its jti immediately, and issue a fresh pair.
+   * Rotate a refresh token: verify it, atomically consume its jti, and issue a fresh pair.
+   *
+   * The jti is consumed with a conditional Redis write (`SET NX EX`) *before*
+   * the new pair is minted. That closes the verify-then-revoke TOCTOU window:
+   * of two concurrent refreshes with the same token exactly one wins the NX
+   * write, and every other attempt fails with `TOKEN_REVOKED` instead of also
+   * receiving a valid token pair.
    */
   async refreshTokenPair(refreshToken: string): Promise<TokenPair> {
     const claims = await this.verifyToken(refreshToken, "refresh");
-    await this.revokeClaims(claims);
+    const remainingSec = Math.max(1, claims.exp - Math.floor(Date.now() / 1000));
+    const consumed = await this.revocationStore.revokeIfAbsent(claims.jti, remainingSec);
+    if (!consumed) {
+      throw new AuthError("TOKEN_REVOKED", "Refresh token has already been used or revoked");
+    }
     return this.issueTokenPair({
       tenantId: claims.tenantId,
       subject: claims.subject,
@@ -150,11 +179,6 @@ export class JwtAuthService {
 
     const remainingSec = Math.max(1, exp - Math.floor(Date.now() / 1000));
     await this.revocationStore.revoke(jti, remainingSec);
-  }
-
-  private async revokeClaims(claims: AuthClaims): Promise<void> {
-    const remainingSec = Math.max(1, claims.exp - Math.floor(Date.now() / 1000));
-    await this.revocationStore.revoke(claims.jti, remainingSec);
   }
 
   private async signToken(params: {

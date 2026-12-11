@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AuthError, type JwtAuthService } from "../auth/jwt.js";
 import { extractBearerToken } from "../auth/middleware.js";
 
@@ -6,8 +6,37 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * Read the bootstrap credential used to gate token minting.
+ * Duplicate/array-valued headers are rejected (treated as missing).
+ */
+function readApiKeyHeader(request: FastifyRequest): string | null {
+  const raw = request.headers["x-api-key"];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Token responses carry bearer credentials, so they must never be cached by
+ * browsers, proxies, or the fetch cache.
+ */
+function applyNoStoreHeaders(reply: FastifyReply): void {
+  reply.header("Cache-Control", "no-store");
+  reply.header("Pragma", "no-cache");
+}
+
 export function registerAuthRoutes(app: FastifyInstance, authService: JwtAuthService): void {
   app.post("/api/auth/token", async (request, reply) => {
+    // Gate token minting behind the bootstrap API key. Without this, anyone
+    // could request tokens for an arbitrary tenantId and defeat tenant isolation.
+    if (!authService.verifyTokenIssueApiKey(readApiKeyHeader(request))) {
+      return reply.code(401).send({
+        error: "UNAUTHORIZED",
+        message: "Missing or invalid X-API-Key",
+      });
+    }
+
     if (!isPlainObject(request.body)) {
       return reply.code(400).send({
         error: "VALIDATION_ERROR",
@@ -32,6 +61,7 @@ export function registerAuthRoutes(app: FastifyInstance, authService: JwtAuthSer
     }
 
     const pair = await authService.issueTokenPair({ tenantId, subject });
+    applyNoStoreHeaders(reply);
     return reply.code(200).send(pair);
   });
 
@@ -53,6 +83,7 @@ export function registerAuthRoutes(app: FastifyInstance, authService: JwtAuthSer
 
     try {
       const pair = await authService.refreshTokenPair(refreshToken);
+      applyNoStoreHeaders(reply);
       return reply.code(200).send(pair);
     } catch (err) {
       if (err instanceof AuthError) {
