@@ -9,6 +9,11 @@ import {
   type JobRepository,
 } from "../jobs/repository.js";
 import type { UpstreamMcpRegistry } from "../mcp/upstream.js";
+import { ToolPolicyEngine } from "../policy/tool-policy.js";
+import {
+  createTenantRateLimitPreHandler,
+  type RateLimiter,
+} from "../ratelimit/token-bucket.js";
 import type { JobWakeupNotifier } from "../worker/wakeup.js";
 
 const DEFAULT_WAIT_MS = 5_000;
@@ -121,25 +126,28 @@ function buildTerminalRpcPayload(id: string | number | null, job: JobRecord) {
   );
 }
 
-function buildAsyncHandoffPayload(id: string | number | null, job: JobRecord) {
+function buildAsyncHandoffPayload(
+  id: string | number | null,
+  job: JobRecord,
+  approvalId?: string | null,
+) {
+  const approvalRequired = job.status === "PENDING_APPROVAL";
+  const handoff = {
+    async: true,
+    approvalRequired,
+    jobId: job.id,
+    ...(approvalId ? { approvalId } : {}),
+    status: job.status,
+    resumeUrl: `/mcp/jobs/${job.id}/events`,
+  };
   return jsonRpcResult(id, {
     content: [
       {
         type: "text",
-        text: JSON.stringify({
-          async: true,
-          jobId: job.id,
-          status: job.status,
-          resumeUrl: `/mcp/jobs/${job.id}/events`,
-        }),
+        text: JSON.stringify(handoff),
       },
     ],
-    _meta: {
-      async: true,
-      jobId: job.id,
-      status: job.status,
-      resumeUrl: `/mcp/jobs/${job.id}/events`,
-    },
+    _meta: handoff,
   });
 }
 
@@ -197,16 +205,22 @@ export interface McpProxyRouteDeps {
   jobRepository: JobRepository;
   upstreamRegistry: UpstreamMcpRegistry;
   wakeupNotifier?: JobWakeupNotifier;
+  policyEngine?: ToolPolicyEngine;
+  rateLimiter?: RateLimiter;
   defaultWaitMs?: number;
   defaultProgressIntervalMs?: number;
 }
 
 export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps): void {
   const requireAuth = createRequireAuthPreHandler(deps.authService);
+  const mcpPreHandlers = deps.rateLimiter
+    ? [requireAuth, createTenantRateLimitPreHandler(deps.rateLimiter)]
+    : [requireAuth];
+  const policyEngine = deps.policyEngine ?? new ToolPolicyEngine();
   const defaultWaitMs = deps.defaultWaitMs ?? DEFAULT_WAIT_MS;
   const defaultProgressMs = deps.defaultProgressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
 
-  app.post("/mcp", { preHandler: requireAuth }, async (request, reply) => {
+  app.post("/mcp", { preHandler: mcpPreHandlers }, async (request, reply) => {
     if (!isPlainObject(request.body) || request.body.jsonrpc !== "2.0") {
       return reply.code(400).send(jsonRpcError(null, -32600, "Invalid JSON-RPC 2.0 request"));
     }
@@ -306,7 +320,10 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         10_000,
       );
 
+      const policy = policyEngine.evaluate(parsedTarget.serverName, parsedTarget.toolName);
+
       let job: JobRecord;
+      let approvalId: string | null = null;
       try {
         const created = await deps.jobRepository.createIdempotent({
           tenantId,
@@ -314,9 +331,12 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
           serverName: parsedTarget.serverName,
           toolName: parsedTarget.toolName,
           arguments: toolArgs,
-          traceId: readHeader(request, "x-trace-id"),
+          traceId: readHeader(request, "x-trace-id") ?? request.traceId,
+          requireApproval: policy.requireApproval,
+          policyRule: policy.policyRule,
         });
         job = created.job;
+        approvalId = created.approval?.id ?? null;
         if (created.created && job.status === "QUEUED" && deps.wakeupNotifier) {
           await deps.wakeupNotifier.notify(job.id);
         }
@@ -333,15 +353,16 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
 
       const accept = (readHeader(request, "accept") ?? "").toLowerCase();
       const wantsSse = accept.includes("text/event-stream");
+      const effectiveWaitMs = job.status === "PENDING_APPROVAL" ? 0 : waitMs;
 
       if (!wantsSse) {
         const latest =
-          waitMs > 0
+          effectiveWaitMs > 0
             ? await waitForJobWithProgress({
                 jobRepository: deps.jobRepository,
                 tenantId,
                 jobId: job.id,
-                waitMs,
+                waitMs: effectiveWaitMs,
                 progressIntervalMs,
                 isClosed: () => false,
               })
@@ -351,7 +372,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         if (isTerminalStatus(current.status)) {
           return reply.code(200).send(buildTerminalRpcPayload(rpcId, current));
         }
-        return reply.code(202).send(buildAsyncHandoffPayload(rpcId, current));
+        return reply.code(202).send(buildAsyncHandoffPayload(rpcId, current, approvalId));
       }
 
       // Streamable HTTP SSE mode: emit progress keepalives and either final result or async job handoff
@@ -382,12 +403,12 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         });
 
         const latest =
-          waitMs > 0
+          effectiveWaitMs > 0
             ? await waitForJobWithProgress({
                 jobRepository: deps.jobRepository,
                 tenantId,
                 jobId: job.id,
-                waitMs,
+                waitMs: effectiveWaitMs,
                 progressIntervalMs,
                 isClosed: () => closed,
                 onProgress: (progressJob, elapsedMs) => {
@@ -409,7 +430,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
           const current = latest ?? job;
           const finalPayload = isTerminalStatus(current.status)
             ? buildTerminalRpcPayload(rpcId, current)
-            : buildAsyncHandoffPayload(rpcId, current);
+            : buildAsyncHandoffPayload(rpcId, current, approvalId);
           writeSseFrame(reply, seq++, "message", finalPayload);
         }
       } finally {

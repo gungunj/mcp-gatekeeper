@@ -9,6 +9,10 @@ import {
   UpstreamMcpRegistry,
   createBuiltinReadonlyServerConfig,
 } from "./mcp/upstream.js";
+import { OutboxWebhookDispatcher } from "./outbox/dispatcher.js";
+import { ToolPolicyEngine } from "./policy/tool-policy.js";
+import { RedisTokenBucketLimiter } from "./ratelimit/token-bucket.js";
+import { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { createMcpJobHandler } from "./worker/mcp-handler.js";
 import { RedisJobWakeupNotifier, RedisJobWakeupSubscriber } from "./worker/wakeup.js";
 import { JobWorker } from "./worker/worker.js";
@@ -22,10 +26,27 @@ async function main(): Promise<void> {
   const jobRepository = new MysqlJobRepository(mysqlPool);
   const wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
   const upstreamRegistry = new UpstreamMcpRegistry([createBuiltinReadonlyServerConfig()]);
+  const policyEngine = new ToolPolicyEngine();
+  const circuitBreakers = new CircuitBreakerRegistry({
+    failureThreshold: config.circuitBreaker.failureThreshold,
+    resetTimeoutMs: config.circuitBreaker.resetTimeoutMs,
+  });
+  const rateLimiter = new RedisTokenBucketLimiter({
+    redis: redisClient,
+    capacity: config.rateLimit.capacity,
+    refillPerSec: config.rateLimit.refillPerSec,
+    failOpen: config.rateLimit.failOpen,
+  });
+  const outboxDispatcher = new OutboxWebhookDispatcher({
+    pool: mysqlPool,
+    webhookUrl: config.webhook.approvalUrl,
+    signingSecret: config.webhook.signingSecret,
+    timeoutMs: config.webhook.timeoutMs,
+  });
 
   const worker = new JobWorker({
     repository: jobRepository,
-    handler: createMcpJobHandler(upstreamRegistry),
+    handler: createMcpJobHandler(upstreamRegistry, circuitBreakers),
     wakeupSubscriber: new RedisJobWakeupSubscriber(config.redisUrl),
   });
 
@@ -36,6 +57,8 @@ async function main(): Promise<void> {
     jobRepository,
     wakeupNotifier,
     upstreamRegistry,
+    policyEngine,
+    rateLimiter,
   });
 
   let shuttingDown = false;
@@ -44,6 +67,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     app.log.info({ signal }, "Shutting down MCP-Gatekeeper gracefully");
     try {
+      await outboxDispatcher.stop();
       await worker.stop();
       await upstreamRegistry.closeAll();
       await app.close();
@@ -63,6 +87,7 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
+  outboxDispatcher.start();
   await worker.start();
   await app.listen({ port: config.port, host: config.host });
 }

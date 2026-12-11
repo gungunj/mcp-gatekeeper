@@ -41,6 +41,20 @@ export interface AppConfig {
      */
     tokenIssueApiKey: string;
   };
+  webhook: {
+    approvalUrl: string | null;
+    signingSecret: string | null;
+    timeoutMs: number;
+  };
+  rateLimit: {
+    capacity: number;
+    refillPerSec: number;
+    failOpen: boolean;
+  };
+  circuitBreaker: {
+    failureThreshold: number;
+    resetTimeoutMs: number;
+  };
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -99,6 +113,20 @@ export function loadConfig(): AppConfig {
       refreshTokenTtlSec: parseIntEnv("JWT_REFRESH_TTL_SEC", 604_800),
       tokenIssueApiKey:
         process.env.AUTH_TOKEN_ISSUE_API_KEY || "dev-bootstrap-key-change-me",
+    },
+    webhook: {
+      approvalUrl: process.env.APPROVAL_WEBHOOK_URL?.trim() || null,
+      signingSecret: process.env.APPROVAL_WEBHOOK_SECRET?.trim() || null,
+      timeoutMs: parseIntEnv("APPROVAL_WEBHOOK_TIMEOUT_MS", 5_000),
+    },
+    rateLimit: {
+      capacity: parseIntEnv("RATE_LIMIT_CAPACITY", 60),
+      refillPerSec: parseIntEnv("RATE_LIMIT_REFILL_PER_SEC", 10),
+      failOpen: parseBoolEnv("RATE_LIMIT_FAIL_OPEN", true),
+    },
+    circuitBreaker: {
+      failureThreshold: parseIntEnv("CB_FAILURE_THRESHOLD", 5),
+      resetTimeoutMs: parseIntEnv("CB_RESET_TIMEOUT_MS", 30_000),
     },
   };
 }

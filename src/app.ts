@@ -3,6 +3,10 @@ import type { JwtAuthService } from "./auth/jwt.js";
 import type { DependencyCheckResult } from "./db/mysql.js";
 import type { JobRepository } from "./jobs/repository.js";
 import type { UpstreamMcpRegistry } from "./mcp/upstream.js";
+import { registerTraceHooks } from "./observability/trace.js";
+import type { ToolPolicyEngine } from "./policy/tool-policy.js";
+import type { RateLimiter } from "./ratelimit/token-bucket.js";
+import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
@@ -18,6 +22,8 @@ export interface AppDependencies extends HealthDependencies {
   jobRepository?: JobRepository;
   wakeupNotifier?: JobWakeupNotifier;
   upstreamRegistry?: UpstreamMcpRegistry;
+  policyEngine?: ToolPolicyEngine;
+  rateLimiter?: RateLimiter;
 }
 
 /**
@@ -25,6 +31,7 @@ export interface AppDependencies extends HealthDependencies {
  */
 export function buildApp(deps: AppDependencies): FastifyInstance {
   const app = Fastify({ logger: true });
+  registerTraceHooks(app);
 
   app.get("/health", async (_request, reply) => {
     const [mysqlCheck, redisCheck] = await Promise.all([
@@ -54,7 +61,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!deps.authService) {
       throw new Error("authService is required when jobRepository routes are enabled");
     }
-    registerJobRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
+    registerJobRoutes(
+      app,
+      deps.jobRepository,
+      deps.authService,
+      deps.wakeupNotifier,
+      deps.rateLimiter,
+    );
+    registerApprovalRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
   }
 
   if (deps.upstreamRegistry) {
@@ -68,6 +82,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       jobRepository: deps.jobRepository,
       upstreamRegistry: deps.upstreamRegistry,
       wakeupNotifier: deps.wakeupNotifier,
+      policyEngine: deps.policyEngine,
+      rateLimiter: deps.rateLimiter,
     });
   }
 

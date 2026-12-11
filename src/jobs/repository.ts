@@ -90,6 +90,36 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
+export class ApprovalNotFoundError extends Error {
+  constructor(approvalId: string) {
+    super(`Approval "${approvalId}" not found`);
+    this.name = "ApprovalNotFoundError";
+  }
+}
+
+export class ApprovalAlreadyDecidedError extends Error {
+  readonly currentStatus: ApprovalStatus;
+
+  constructor(approvalId: string, currentStatus: ApprovalStatus) {
+    super(`Approval "${approvalId}" is already ${currentStatus}`);
+    this.name = "ApprovalAlreadyDecidedError";
+    this.currentStatus = currentStatus;
+  }
+}
+
+export interface DecideApprovalParams {
+  tenantId: string;
+  approvalId: string;
+  decision: "APPROVED" | "REJECTED";
+  decidedBy: string;
+  reason?: string | null;
+}
+
+export interface DecideApprovalResult {
+  approval: ApprovalRecord;
+  job: JobRecord;
+}
+
 export interface ClaimJobParams {
   workerId: string;
   leaseMs: number;
@@ -126,6 +156,9 @@ export interface JobRepository {
   renewLease(params: RenewLeaseParams): Promise<boolean>;
   completeJob(params: CompleteJobParams): Promise<boolean>;
   failJob(params: FailJobParams): Promise<FailJobOutcome>;
+  listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]>;
+  getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null>;
+  decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
 }
 
 interface JobRow extends mysql.RowDataPacket {
@@ -291,6 +324,28 @@ export class MysqlJobRepository implements JobRepository {
           `INSERT INTO approvals (id, job_id, tenant_id, policy_rule, status)
            VALUES (?, ?, ?, ?, 'PENDING')`,
           [approvalId, jobId, input.tenantId, policyRule],
+        );
+
+        const outboxId = randomUUID();
+        await conn.execute(
+          `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload_json, status)
+           VALUES (?, ?, 'approval.requested', ?, ?, 'PENDING')`,
+          [
+            outboxId,
+            input.tenantId,
+            approvalId,
+            JSON.stringify({
+              event: "approval.requested",
+              approvalId,
+              jobId,
+              tenantId: input.tenantId,
+              serverName: input.serverName,
+              toolName: input.toolName,
+              arguments: input.arguments,
+              policyRule,
+              traceId,
+            }),
+          ],
         );
       }
 
@@ -555,5 +610,116 @@ export class MysqlJobRepository implements JobRepository {
     );
     const row = rows[0];
     return row ? mapApprovalRow(row) : null;
+  }
+
+  async listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]> {
+    const [rows] = status
+      ? await this.pool.query<ApprovalRow[]>(
+          `SELECT * FROM approvals WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100`,
+          [tenantId, status],
+        )
+      : await this.pool.query<ApprovalRow[]>(
+          `SELECT * FROM approvals WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100`,
+          [tenantId],
+        );
+    return rows.map(mapApprovalRow);
+  }
+
+  async getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null> {
+    const [rows] = await this.pool.query<ApprovalRow[]>(
+      `SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1`,
+      [approvalId, tenantId],
+    );
+    const row = rows[0];
+    return row ? mapApprovalRow(row) : null;
+  }
+
+  async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    const conn = await this.pool.getConnection();
+    const reason = params.reason?.trim() || null;
+
+    try {
+      await conn.beginTransaction();
+
+      const [approvalRows] = await conn.query<ApprovalRow[]>(
+        `SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE`,
+        [params.approvalId, params.tenantId],
+      );
+      const approvalRow = approvalRows[0];
+      if (!approvalRow) {
+        throw new ApprovalNotFoundError(params.approvalId);
+      }
+      if (approvalRow.status !== "PENDING") {
+        throw new ApprovalAlreadyDecidedError(params.approvalId, approvalRow.status);
+      }
+
+      const [approvalUpdate] = await conn.execute<mysql.ResultSetHeader>(
+        `UPDATE approvals
+         SET status = ?, decided_by = ?, decision_reason = ?, decided_at = NOW(3)
+         WHERE id = ? AND tenant_id = ? AND status = 'PENDING'`,
+        [params.decision, params.decidedBy, reason, params.approvalId, params.tenantId],
+      );
+      if (approvalUpdate.affectedRows !== 1) {
+        throw new ApprovalAlreadyDecidedError(params.approvalId, approvalRow.status);
+      }
+
+      if (params.decision === "APPROVED") {
+        // Unfreeze execution timer: queued_at is stamped only once human approval passes.
+        await conn.execute(
+          `UPDATE mcp_jobs
+           SET status = 'QUEUED', queued_at = NOW(3), available_at = NOW(3)
+           WHERE id = ? AND tenant_id = ? AND status = 'PENDING_APPROVAL'`,
+          [approvalRow.job_id, params.tenantId],
+        );
+      } else {
+        await conn.execute(
+          `UPDATE mcp_jobs
+           SET status = 'REJECTED', error_message = ?
+           WHERE id = ? AND tenant_id = ? AND status = 'PENDING_APPROVAL'`,
+          [reason || `Rejected by ${params.decidedBy}`, approvalRow.job_id, params.tenantId],
+        );
+      }
+
+      const outboxId = randomUUID();
+      await conn.execute(
+        `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload_json, status)
+         VALUES (?, ?, 'approval.decided', ?, ?, 'PENDING')`,
+        [
+          outboxId,
+          params.tenantId,
+          params.approvalId,
+          JSON.stringify({
+            event: "approval.decided",
+            approvalId: params.approvalId,
+            jobId: approvalRow.job_id,
+            tenantId: params.tenantId,
+            decision: params.decision,
+            decidedBy: params.decidedBy,
+            reason,
+          }),
+        ],
+      );
+
+      const [updatedApprovals] = await conn.query<ApprovalRow[]>(
+        `SELECT * FROM approvals WHERE id = ? LIMIT 1`,
+        [params.approvalId],
+      );
+      const [updatedJobs] = await conn.query<JobRow[]>(
+        `SELECT * FROM mcp_jobs WHERE id = ? LIMIT 1`,
+        [approvalRow.job_id],
+      );
+
+      await conn.commit();
+
+      return {
+        approval: mapApprovalRow(updatedApprovals[0]!),
+        job: mapJobRow(updatedJobs[0]!),
+      };
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 }

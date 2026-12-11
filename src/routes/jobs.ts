@@ -6,6 +6,10 @@ import {
   type CreateJobInput,
   type JobRepository,
 } from "../jobs/repository.js";
+import {
+  createTenantRateLimitPreHandler,
+  type RateLimiter,
+} from "../ratelimit/token-bucket.js";
 import type { JobWakeupNotifier } from "../worker/wakeup.js";
 
 function readSingleHeader(request: FastifyRequest, name: string): string | null {
@@ -105,7 +109,7 @@ function parseCreateJobBody(
     policyRule = body.policyRule.trim();
   }
 
-  let traceId = readSingleHeader(request, "x-trace-id");
+  let traceId = readSingleHeader(request, "x-trace-id") ?? request.traceId ?? null;
   if (body.traceId !== undefined && body.traceId !== null) {
     if (typeof body.traceId !== "string" || body.traceId.trim().length > 64) {
       return { ok: false, message: "traceId must be a string <= 64 chars" };
@@ -137,10 +141,14 @@ export function registerJobRoutes(
   jobRepository: JobRepository,
   authService: JwtAuthService,
   wakeupNotifier?: JobWakeupNotifier,
+  rateLimiter?: RateLimiter,
 ): void {
   const requireAuth = createRequireAuthPreHandler(authService);
+  const submitPreHandlers = rateLimiter
+    ? [requireAuth, createTenantRateLimitPreHandler(rateLimiter)]
+    : [requireAuth];
 
-  app.post("/api/jobs", { preHandler: requireAuth }, async (request, reply) => {
+  app.post("/api/jobs", { preHandler: submitPreHandlers }, async (request, reply) => {
     const tenantId = request.auth!.tenantId;
 
     const parsed = parseCreateJobBody(request, tenantId);
