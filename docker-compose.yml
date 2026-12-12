@@ -37,6 +37,36 @@ services:
       timeout: 3s
       retries: 10
 
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mcp-gatekeeper-app
+    profiles: ["full"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: ${PORT:-3000}
+      HOST: 0.0.0.0
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-gatekeeper}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-gatekeeper_dev}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-mcp_gatekeeper}
+      MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL: "true"
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-mcp-gatekeeper-dev-secret-change-in-prod-32b}
+      AUTH_TOKEN_ISSUE_API_KEY: ${AUTH_TOKEN_ISSUE_API_KEY:-dev-bootstrap-key-change-me}
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - artifact_data:/app/.artifacts
+
 volumes:
   mysql_data:
   redis_data:
+  artifact_data:

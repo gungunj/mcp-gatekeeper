@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: gatekeeper_root
+          MYSQL_DATABASE: mcp_gatekeeper
+          MYSQL_USER: gatekeeper
+          MYSQL_PASSWORD: gatekeeper_dev
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ugatekeeper -pgatekeeper_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_USER: gatekeeper
+      MYSQL_PASSWORD: gatekeeper_dev
+      MYSQL_DATABASE: mcp_gatekeeper
+      MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL: "true"
+      REDIS_URL: redis://127.0.0.1:6379
+      JWT_SECRET: ci-test-jwt-secret-must-be-at-least-32-chars
+      AUTH_TOKEN_ISSUE_API_KEY: ci-bootstrap-key
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.6.5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Apply MySQL migrations
+        run: pnpm db:migrate
+
+      - name: Run unit and integration tests
+        run: pnpm test
+
+      - name: Run 20-case traffic replay eval
+        run: pnpm run eval
