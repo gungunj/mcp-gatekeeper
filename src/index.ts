@@ -2,6 +2,7 @@ import { buildApp } from "./app.js";
 import { LocalFileArtifactStore } from "./artifacts/store.js";
 import { JwtAuthService } from "./auth/jwt.js";
 import { RedisTokenRevocationStore, type TokenRevocationStore } from "./auth/revocation.js";
+import { DEFAULT_UPSTREAMS_PATH, loadUpstreamsFile } from "./cli/init.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { createMysqlPool, pingMysql, type DependencyCheckResult } from "./db/mysql.js";
 import { createRedisClient, pingRedis } from "./db/redis.js";
@@ -31,7 +32,13 @@ import { JobWorker } from "./worker/worker.js";
 
 export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   const config = overrideConfig ?? loadConfig();
-  const upstreamRegistry = new UpstreamMcpRegistry([createBuiltinReadonlyServerConfig()]);
+  const extraUpstreams = await loadUpstreamsFile(
+    process.env.UPSTREAMS_CONFIG_PATH || DEFAULT_UPSTREAMS_PATH,
+  );
+  const upstreamRegistry = new UpstreamMcpRegistry([
+    createBuiltinReadonlyServerConfig(),
+    ...extraUpstreams,
+  ]);
   const policyEngine = new ToolPolicyEngine();
   const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
   const circuitBreakers = new CircuitBreakerRegistry({
