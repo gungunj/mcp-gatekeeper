@@ -4,9 +4,13 @@ import {
   type UpstreamServerConfig,
 } from "./mcp/upstream-config.js";
 
+export type StorageMode = "mysql" | "sqlite";
+
 export interface AppConfig {
   port: number;
   host: string;
+  storageMode: StorageMode;
+  sqlitePath: string;
   mysql: {
     host: string;
     port: number;
@@ -87,9 +91,16 @@ export function loadConfig(): AppConfig {
   const isLocalMysql =
     mysqlHost === "127.0.0.1" || mysqlHost === "localhost" || mysqlHost === "::1";
 
+  const rawStorageMode = (process.env.STORAGE_MODE || "mysql").trim().toLowerCase();
+  if (rawStorageMode !== "mysql" && rawStorageMode !== "sqlite") {
+    throw new Error(`Invalid STORAGE_MODE: ${rawStorageMode} (expected "mysql" or "sqlite")`);
+  }
+
   return {
     port: parseIntEnv("PORT", 3000),
     host: process.env.HOST || "127.0.0.1",
+    storageMode: rawStorageMode,
+    sqlitePath: process.env.SQLITE_PATH?.trim() || ".gatekeeper/gatekeeper.db",
     mysql: {
       host: mysqlHost,
       port: parseIntEnv("MYSQL_PORT", 3306),

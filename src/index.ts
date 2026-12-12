@@ -1,31 +1,36 @@
 import { buildApp } from "./app.js";
 import { LocalFileArtifactStore } from "./artifacts/store.js";
 import { JwtAuthService } from "./auth/jwt.js";
-import { RedisTokenRevocationStore } from "./auth/revocation.js";
-import { loadConfig } from "./config.js";
-import { createMysqlPool, pingMysql } from "./db/mysql.js";
+import { RedisTokenRevocationStore, type TokenRevocationStore } from "./auth/revocation.js";
+import { loadConfig, type AppConfig } from "./config.js";
+import { createMysqlPool, pingMysql, type DependencyCheckResult } from "./db/mysql.js";
 import { createRedisClient, pingRedis } from "./db/redis.js";
-import { MysqlJobRepository } from "./jobs/repository.js";
+import { MysqlJobRepository, type JobRepository } from "./jobs/repository.js";
+import {
+  InMemoryJobWakeupBus,
+  InMemoryTokenBucketLimiter,
+  InMemoryTokenRevocationStore,
+} from "./lite/memory-adapters.js";
+import { SqliteJobRepository } from "./lite/sqlite-repository.js";
 import {
   UpstreamMcpRegistry,
   createBuiltinReadonlyServerConfig,
 } from "./mcp/upstream.js";
 import { OutboxWebhookDispatcher } from "./outbox/dispatcher.js";
 import { ToolPolicyEngine } from "./policy/tool-policy.js";
-import { RedisTokenBucketLimiter } from "./ratelimit/token-bucket.js";
+import { RedisTokenBucketLimiter, type RateLimiter } from "./ratelimit/token-bucket.js";
 import { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { createMcpJobHandler } from "./worker/mcp-handler.js";
-import { RedisJobWakeupNotifier, RedisJobWakeupSubscriber } from "./worker/wakeup.js";
+import {
+  RedisJobWakeupNotifier,
+  RedisJobWakeupSubscriber,
+  type JobWakeupNotifier,
+  type JobWakeupSubscriber,
+} from "./worker/wakeup.js";
 import { JobWorker } from "./worker/worker.js";
 
-async function main(): Promise<void> {
-  const config = loadConfig();
-  const mysqlPool = createMysqlPool(config.mysql);
-  const redisClient = createRedisClient(config.redisUrl);
-  const revocationStore = new RedisTokenRevocationStore(redisClient);
-  const authService = new JwtAuthService(config.auth, revocationStore);
-  const jobRepository = new MysqlJobRepository(mysqlPool);
-  const wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
+export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
+  const config = overrideConfig ?? loadConfig();
   const upstreamRegistry = new UpstreamMcpRegistry([createBuiltinReadonlyServerConfig()]);
   const policyEngine = new ToolPolicyEngine();
   const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
@@ -33,31 +38,80 @@ async function main(): Promise<void> {
     failureThreshold: config.circuitBreaker.failureThreshold,
     resetTimeoutMs: config.circuitBreaker.resetTimeoutMs,
   });
-  const rateLimiter = new RedisTokenBucketLimiter({
-    redis: redisClient,
-    capacity: config.rateLimit.capacity,
-    refillPerSec: config.rateLimit.refillPerSec,
-    failOpen: config.rateLimit.failOpen,
-  });
-  const outboxDispatcher = new OutboxWebhookDispatcher({
-    pool: mysqlPool,
-    webhookUrl: config.webhook.approvalUrl,
-    signingSecret: config.webhook.signingSecret,
-    timeoutMs: config.webhook.timeoutMs,
-  });
 
+  let jobRepository: JobRepository;
+  let revocationStore: TokenRevocationStore;
+  let wakeupNotifier: JobWakeupNotifier;
+  let wakeupSubscriber: JobWakeupSubscriber;
+  let rateLimiter: RateLimiter;
+  let checkPrimaryDb: () => Promise<DependencyCheckResult>;
+  let checkCache: () => Promise<DependencyCheckResult>;
+  let cleanupResources: () => Promise<void>;
+
+  if (config.storageMode === "sqlite") {
+    const sqliteRepo = new SqliteJobRepository(config.sqlitePath);
+    const memoryBus = new InMemoryJobWakeupBus();
+
+    jobRepository = sqliteRepo;
+    revocationStore = new InMemoryTokenRevocationStore();
+    wakeupNotifier = memoryBus;
+    wakeupSubscriber = memoryBus;
+    rateLimiter = new InMemoryTokenBucketLimiter(
+      config.rateLimit.capacity,
+      config.rateLimit.refillPerSec,
+    );
+    checkPrimaryDb = () => sqliteRepo.ping();
+    checkCache = async () => ({ ok: true, latencyMs: 0 });
+    cleanupResources = async () => {
+      sqliteRepo.close();
+    };
+  } else {
+    const mysqlPool = createMysqlPool(config.mysql);
+    const redisClient = createRedisClient(config.redisUrl);
+    const outboxDispatcher = new OutboxWebhookDispatcher({
+      pool: mysqlPool,
+      webhookUrl: config.webhook.approvalUrl,
+      signingSecret: config.webhook.signingSecret,
+      timeoutMs: config.webhook.timeoutMs,
+    });
+    outboxDispatcher.start();
+
+    jobRepository = new MysqlJobRepository(mysqlPool);
+    revocationStore = new RedisTokenRevocationStore(redisClient);
+    wakeupNotifier = new RedisJobWakeupNotifier(redisClient);
+    wakeupSubscriber = new RedisJobWakeupSubscriber(config.redisUrl);
+    rateLimiter = new RedisTokenBucketLimiter({
+      redis: redisClient,
+      capacity: config.rateLimit.capacity,
+      refillPerSec: config.rateLimit.refillPerSec,
+      failOpen: config.rateLimit.failOpen,
+    });
+    checkPrimaryDb = () => pingMysql(mysqlPool);
+    checkCache = () => pingRedis(redisClient);
+    cleanupResources = async () => {
+      await outboxDispatcher.stop();
+      await mysqlPool.end();
+      if (redisClient.status !== "end") {
+        await redisClient.quit().catch(() => {
+          redisClient.disconnect();
+        });
+      }
+    };
+  }
+
+  const authService = new JwtAuthService(config.auth, revocationStore);
   const worker = new JobWorker({
     repository: jobRepository,
     handler: createMcpJobHandler(upstreamRegistry, circuitBreakers, {
       store: artifactStore,
       maxInlineChars: config.artifact.maxInlineChars,
     }),
-    wakeupSubscriber: new RedisJobWakeupSubscriber(config.redisUrl),
+    wakeupSubscriber,
   });
 
   const app = buildApp({
-    pingMysql: () => pingMysql(mysqlPool),
-    pingRedis: () => pingRedis(redisClient),
+    pingMysql: checkPrimaryDb,
+    pingRedis: checkCache,
     authService,
     jobRepository,
     wakeupNotifier,
@@ -74,16 +128,10 @@ async function main(): Promise<void> {
     shuttingDown = true;
     app.log.info({ signal }, "Shutting down MCP-Gatekeeper gracefully");
     try {
-      await outboxDispatcher.stop();
       await worker.stop();
       await upstreamRegistry.closeAll();
       await app.close();
-      await mysqlPool.end();
-      if (redisClient.status !== "end") {
-        await redisClient.quit().catch(() => {
-          redisClient.disconnect();
-        });
-      }
+      await cleanupResources();
       process.exit(0);
     } catch (err) {
       app.log.error(err, "Error during graceful shutdown");
@@ -94,12 +142,27 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
-  outboxDispatcher.start();
   await worker.start();
   await app.listen({ port: config.port, host: config.host });
+
+  if (config.storageMode === "sqlite") {
+    console.log(
+      `\nMCP-Gatekeeper running in Zero-Config SQLite mode (${config.sqlitePath})\n` +
+        `  Dashboard : http://${config.host}:${config.port}/dashboard\n` +
+        `  MCP Proxy : http://${config.host}:${config.port}/mcp\n` +
+        `  Health    : http://${config.host}:${config.port}/health\n` +
+        `  Dev Key   : ${config.auth.tokenIssueApiKey}\n`,
+    );
+  }
 }
 
-main().catch((err) => {
-  console.error("Failed to start MCP-Gatekeeper:", err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith("/index.ts") || process.argv[1].endsWith("/index.js"));
+
+if (isDirectRun) {
+  startGateway().catch((err) => {
+    console.error("Failed to start MCP-Gatekeeper:", err);
+    process.exit(1);
+  });
+}

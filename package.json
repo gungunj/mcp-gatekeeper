@@ -3,9 +3,13 @@
   "version": "0.1.0",
   "description": "Headless API-First MCP runtime security & reliable execution gateway",
   "type": "module",
+  "bin": {
+    "mcp-gatekeeper": "./dist/cli.js"
+  },
   "license": "MIT",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "start:lite": "STORAGE_MODE=sqlite tsx src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
     "db:migrate": "tsx src/db/migrate.ts",
