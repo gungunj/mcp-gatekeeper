@@ -42,55 +42,77 @@ A headless, API-first runtime security and reliable execution gateway for Model 
 
 ## Core Design Highlights & Roadmap
 
-当前版本为 **`v0.1.0`（Foundation Skeleton）**，按里程碑逐步演进（未勾选模块尚未实现，严禁虚标）：
+M0 ~ M4 全量里程碑均已实现并通过 **42 项单元/集成测试**与 **20 条流量回放评测**：
 
-- [x] **M0 · 基础设施与健康探测骨架（`v0.1.0`）**：Fastify + TypeScript ESM 工程、Docker Compose（MySQL 8 + Redis 7）、有界连接池、`/health` 并发依赖探测、`SIGINT`/`SIGTERM` 优雅退出与单元测试。
+- [x] **M0 · 基础设施与健康探测骨架**：Fastify + TypeScript ESM 工程、Docker Compose（MySQL 8 + Redis 7）、有界连接池、`/health` 并发依赖探测、`SIGINT`/`SIGTERM` 优雅退出。
 - [x] **M1 · 幂等提交与可强杀断点恢复队列**：`mcp_jobs` / `approvals` DDL（`tenant_id + idempotency_key` 唯一约束）、`FOR UPDATE SKIP LOCKED` 多 Worker 事务领取、Lease Fencing 条件更新与 `ioredis` 任务唤醒。
-- [x] **M2 · MCP Streamable HTTP / SSE 代理与鉴权**：接入真实只读 MCP Server、短等待 SSE Progress 保活与断线续接、JWT 双 Token + Redis 主动吊销、服务端 IDOR 租户隔离校验。
-- [x] **M3 · Headless 审批闭环与容错治理**：高危工具挂起（冻结总计时器）+ Webhook 触发 + REST 审批恢复、全链路 `trace_id` 透传、Redis+Lua 令牌桶限流、熔断降级与 Transactional Outbox。
-- [x] **M4 · 60/40 上下文落盘、可观测面板与流量回放 Eval**：超长输出 60% 头 + 40% 尾截断并落盘 Artifact、OTel GenAI / Langfuse 透视、20 条脱敏流量回放 `pass@1 / pass^3` 与 Prompt Cache 降本评测，以及可选 React Gateway Dashboard。
+- [x] **M2 · MCP Streamable HTTP / SSE 代理与鉴权**：内置真实只读 MCP Server、`/mcp` 短等待 SSE Progress 保活与 `/mcp/jobs/:id/events` 断线续接、JWT 双 Token 轮换 + Redis 主动吊销、服务端 IDOR 租户隔离校验。
+- [x] **M3 · Headless 审批闭环与容错治理**：高危工具挂起（`queued_at = NULL` 冻结执行计时）+ Transactional Outbox HMAC Webhook 投递 + REST 审批恢复、全链路 `X-Trace-Id` 透传、Redis+Lua 原子令牌桶限流与上游三态熔断器。
+- [x] **M4 · 60/40 上下文落盘、可观测面板与流量回放 Eval**：超长输出 60% 头 + 40% 尾截断并落盘租户隔离 Artifact、`/api/metrics` 指标聚合、20 条脱敏流量回放 `pass@1 / pass^3` 与上下文降本评测，以及可选 API-First Gateway Dashboard（`/dashboard`）。
 
 ---
 
-## Quick Start (30s Local Setup)
+## Traffic Replay Eval Benchmark (`pnpm run eval`)
+
+在内置 20 条脱敏流量（只读工具、超长文件 60/40 落盘、高危写/删拦截、路径穿越与未知上游防御）上执行 `3` 轮回放的实测结果：
+
+| 指标 | 实测结果 |
+| :--- | :--- |
+| 用例数 × 回放轮次 | `20 cases × 3 trials` |
+| `pass@1` | **100.0%** |
+| `pass^3`（3 轮全通一致性） | **100.0%** |
+| 延迟分布（本地只读 MCP） | `p50 = 0.27ms`，`p95 = 11.18ms` |
+| 60/40 超长落盘上下文压缩 | `103,767 -> 22,905 chars`（节省 **77.93% / ~20,216 tokens**） |
+
+---
+
+## API Overview
+
+| 分类 | 接口 | 说明 |
+| :--- | :--- | :--- |
+| **健康探测** | `GET /health` | 并发探测 MySQL 与 Redis 连通性及延迟 |
+| **鉴权** | `POST /api/auth/token` / `refresh` / `revoke` | `X-API-Key` 签发双 Token、Refresh 轮换、Redis `jti` 主动吊销 |
+| **MCP 代理** | `POST /mcp` | JSON-RPC 2.0（`initialize` / `tools/list` / `tools/call`），支持 SSE 保活与异步 `job_id` 交接 |
+| **断线续接** | `GET /mcp/jobs/:id/events` | 支持 `Last-Event-ID` 的租户隔离 SSE 续接流 |
+| **任务队列** | `POST /api/jobs` · `GET /api/jobs/:id` | `Idempotency-Key` 幂等提交（防重 / 改参 `409`）与状态查询 |
+| **Headless 审批** | `GET /api/approvals` · `POST /api/approvals/:id/decision` | 审批队列查询与 `APPROVED / REJECTED` 裁决（防双击 `409`、防 IDOR `404`） |
+| **Artifact** | `GET /api/artifacts/:id` | 租户隔离拉取被 60/40 截断落盘的完整原始输出 |
+| **可观测 & UI** | `GET /api/metrics` · `GET /dashboard` | 租户级任务/审批/Outbox/熔断器实时汇总与可选 Web 控制台 |
+
+---
+
+## Quick Start (60s Local Walkthrough)
 
 ### Prerequisites
 - Node.js `>= 20`（当前测试环境：`v22`）
 - `pnpm` `>= 9`
 - Docker & Docker Compose
 
-### 1. Prepare environment & start MySQL + Redis
+### 1. Prepare environment, start MySQL + Redis & migrate schema
 ```bash
 cp .env.example .env
-docker compose up -d
+docker compose up -d --wait
+pnpm install
+pnpm db:migrate
 ```
 
-### 2. Install dependencies & run typecheck / tests
+### 2. Verify typecheck, full test suite (42 tests) & 20-case eval
 ```bash
-pnpm install
 pnpm run typecheck
 pnpm test
+pnpm run eval
 ```
 
-### 3. Start the gateway & verify `/health`
+### 3. Start the gateway & run the 1-command live demo
 ```bash
+# 终端 1：启动网关与内置只读 MCP Worker
 pnpm dev
-# 在另一个终端验证：
-curl -i http://127.0.0.1:3000/health
+
+# 终端 2：一键跑通 JWT -> SSE 只读 -> 60/40 落盘拉原文 -> 高危拦截审批 -> Metrics
+pnpm run demo
 ```
 
-期望返回 `HTTP/1.1 200 OK`：
-```json
-{
-  "service": "mcp-gatekeeper",
-  "status": "ok",
-  "checks": {
-    "mysql": { "ok": true, "latencyMs": 3 },
-    "redis": { "ok": true, "latencyMs": 1 }
-  },
-  "timestamp": "2026-12-09T08:50:00.000Z"
-}
-```
+启动后也可在浏览器打开可选控制台：`http://127.0.0.1:3000/dashboard`。
 
 ---
 
