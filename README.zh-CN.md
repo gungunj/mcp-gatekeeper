@@ -8,6 +8,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org/)
 
+![MCP-Gatekeeper 演示](./docs/demo.gif)
+
 ---
 
 ## 为什么需要 MCP-Gatekeeper？
@@ -66,7 +68,7 @@ pnpm run demo
 
 | 指标 | 实测结果 |
 | :--- | :--- |
-| 自动化测试套件 | **43/43 全部通过**（含零依赖 SQLite 与真实 MySQL/Redis） |
+| 自动化测试套件 | **44/44 全部通过**（含零依赖 SQLite 与真实 MySQL/Redis） |
 | `pass@1` / `pass^3`（20 用例 × 3 轮） | **100.0% / 100.0%** |
 | 本地只读 MCP 延迟 | `p50 = 0.27ms`，`p95 = 11.18ms` |
 | 60/40 超长落盘上下文压缩 | `103,767 -> 22,905 chars`（节省 **77.93% / ~20,216 tokens**） |

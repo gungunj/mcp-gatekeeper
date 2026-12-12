@@ -7,7 +7,9 @@
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-43%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
+[![Tests](https://img.shields.io/badge/Tests-44%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
+
+![MCP-Gatekeeper Live Demo](./docs/demo.gif)
 
 ---
 
@@ -48,6 +50,14 @@ pnpm run demo
 
 Then open the optional API-first console in your browser: **`http://127.0.0.1:3000/dashboard`**.
 
+Want to wrap your existing Claude Code / Cursor `mcp.json` safely (with automatic backup)?
+
+```bash
+pnpm run build
+node dist/cli.js init --dry-run
+node dist/cli.js init --config /path/to/mcp.json
+```
+
 ---
 
 ## Architecture
@@ -78,7 +88,7 @@ Replaying **20 sanitized MCP traffic cases × 3 trials** across read-only tools,
 
 | Metric | Measured Result |
 | :--- | :--- |
-| Automated Test Suite (`pnpm test`) | **43 / 43 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
+| Automated Test Suite (`pnpm test`) | **44 / 44 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
 | `pass@1` | **100.0%** |
 | `pass^3` (all 3 trials consistent) | **100.0%** |
 | Local read-only MCP latency | `p50 = 0.27ms`, `p95 = 11.18ms` |
