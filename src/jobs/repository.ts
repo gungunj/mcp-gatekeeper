@@ -176,6 +176,41 @@ export interface UpsertPolicyRuleInput {
   policyRule: string;
 }
 
+export type AuditOutcome =
+  | "ALLOW"
+  | "DENY"
+  | "PAUSED"
+  | "APPROVED"
+  | "REJECTED"
+  | "EXPIRED"
+  | "ERROR";
+
+export interface AuditLogRecord {
+  id: string;
+  tenantId: string;
+  actor: string;
+  actorRole: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  outcome: AuditOutcome;
+  traceId: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface CreateAuditLogInput {
+  tenantId: string;
+  actor: string;
+  actorRole: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  outcome: AuditOutcome;
+  traceId?: string | null;
+  details?: Record<string, unknown>;
+}
+
 export interface JobRepository {
   createIdempotent(input: CreateJobInput): Promise<CreateJobResult>;
   getById(tenantId: string, jobId: string): Promise<JobWithApproval | null>;
@@ -191,6 +226,11 @@ export interface JobRepository {
   listPolicyRules(tenantId: string): Promise<StoredPolicyRule[]>;
   upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule>;
   deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean>;
+  recordAuditLog(input: CreateAuditLogInput): Promise<void>;
+  listAuditLogs(
+    tenantId: string,
+    options?: { action?: string; limit?: number },
+  ): Promise<AuditLogRecord[]>;
 }
 
 interface JobRow extends mysql.RowDataPacket {
@@ -241,6 +281,20 @@ interface PolicyRuleRow extends mysql.RowDataPacket {
   policy_rule: string;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface AuditLogRow extends mysql.RowDataPacket {
+  id: string;
+  tenant_id: string;
+  actor: string;
+  actor_role: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  outcome: AuditOutcome;
+  trace_id: string | null;
+  details_json: unknown;
+  created_at: Date | string;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -953,5 +1007,57 @@ export class MysqlJobRepository implements JobRepository {
       [ruleId, tenantId],
     );
     return result.affectedRows === 1;
+  }
+
+  async recordAuditLog(input: CreateAuditLogInput): Promise<void> {
+    await this.pool.execute(
+      `INSERT INTO audit_logs (
+         id, tenant_id, actor, actor_role, action,
+         resource_type, resource_id, outcome, trace_id, details_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        randomUUID(),
+        input.tenantId,
+        input.actor,
+        input.actorRole,
+        input.action,
+        input.resourceType,
+        input.resourceId,
+        input.outcome,
+        input.traceId ?? null,
+        JSON.stringify(input.details ?? {}),
+      ],
+    );
+  }
+
+  async listAuditLogs(
+    tenantId: string,
+    options: { action?: string; limit?: number } = {},
+  ): Promise<AuditLogRecord[]> {
+    const limit = Math.min(200, Math.max(1, Math.round(options.limit ?? 50)));
+    const action = options.action?.trim();
+    const [rows] = action
+      ? await this.pool.query<AuditLogRow[]>(
+          `SELECT * FROM audit_logs WHERE tenant_id = ? AND action = ? ORDER BY created_at DESC LIMIT ?`,
+          [tenantId, action, limit],
+        )
+      : await this.pool.query<AuditLogRow[]>(
+          `SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?`,
+          [tenantId, limit],
+        );
+
+    return rows.map((row) => ({
+      id: row.id,
+      tenantId: row.tenant_id,
+      actor: row.actor,
+      actorRole: row.actor_role,
+      action: row.action,
+      resourceType: row.resource_type,
+      resourceId: row.resource_id,
+      outcome: row.outcome,
+      traceId: row.trace_id,
+      details: parseArgumentsJson(row.details_json),
+      createdAt: toIsoString(row.created_at)!,
+    }));
   }
 }

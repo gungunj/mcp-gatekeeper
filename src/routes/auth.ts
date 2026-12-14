@@ -1,5 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { AuthError, type JwtAuthService } from "../auth/jwt.js";
+import {
+  AuthError,
+  isValidUserRole,
+  type JwtAuthService,
+  type UserRole,
+} from "../auth/jwt.js";
 import { extractBearerToken } from "../auth/middleware.js";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -60,7 +65,18 @@ export function registerAuthRoutes(app: FastifyInstance, authService: JwtAuthSer
       });
     }
 
-    const pair = await authService.issueTokenPair({ tenantId, subject });
+    let role: UserRole = "agent";
+    if (request.body.role !== undefined) {
+      if (!isValidUserRole(request.body.role)) {
+        return reply.code(400).send({
+          error: "VALIDATION_ERROR",
+          message: 'role must be one of "agent", "approver", or "admin"',
+        });
+      }
+      role = request.body.role;
+    }
+
+    const pair = await authService.issueTokenPair({ tenantId, subject, role });
     applyNoStoreHeaders(reply);
     return reply.code(200).send(pair);
   });

@@ -1,6 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { JwtAuthService } from "../auth/jwt.js";
-import { createRequireAuthPreHandler } from "../auth/middleware.js";
+import {
+  createRequireAuthPreHandler,
+  createRequireRolePreHandler,
+} from "../auth/middleware.js";
 import type { JobRepository } from "../jobs/repository.js";
 import { ToolPolicyEngine, type PolicyAction } from "../policy/tool-policy.js";
 
@@ -15,6 +18,24 @@ export function registerPolicyRoutes(
   policyEngine?: ToolPolicyEngine,
 ): void {
   const requireAuth = createRequireAuthPreHandler(authService);
+  const requireAdmin = createRequireRolePreHandler(
+    ["admin"],
+    async ({ request, requiredRoles }) => {
+      const auth = request.auth;
+      if (!auth) return;
+      await jobRepository.recordAuditLog({
+        tenantId: auth.tenantId,
+        actor: auth.subject,
+        actorRole: auth.role,
+        action: "rbac.denied",
+        resourceType: "policy_rule",
+        resourceId: (request.params as { id?: string })?.id ?? "upsert",
+        outcome: "DENY",
+        traceId: request.traceId,
+        details: { requiredRoles, method: request.method, path: request.url },
+      });
+    },
+  );
   const engine = policyEngine ?? new ToolPolicyEngine();
 
   app.get("/api/policies", { preHandler: requireAuth }, async (request, reply) => {
@@ -26,7 +47,7 @@ export function registerPolicyRoutes(
     });
   });
 
-  app.post("/api/policies", { preHandler: requireAuth }, async (request, reply) => {
+  app.post("/api/policies", { preHandler: [requireAuth, requireAdmin] }, async (request, reply) => {
     const tenantId = request.auth!.tenantId;
     if (!isPlainObject(request.body)) {
       return reply.code(400).send({
@@ -83,12 +104,24 @@ export function registerPolicyRoutes(
       policyRule,
     });
 
+    await jobRepository.recordAuditLog({
+      tenantId,
+      actor: request.auth!.subject,
+      actorRole: request.auth!.role,
+      action: "policy.upserted",
+      resourceType: "policy_rule",
+      resourceId: saved.id,
+      outcome: "ALLOW",
+      traceId: request.traceId,
+      details: { serverName, toolPattern, action: rawAction, policyRule },
+    });
+
     return reply.code(201).send({ rule: saved });
   });
 
   app.delete<{ Params: { id: string } }>(
     "/api/policies/:id",
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, requireAdmin] },
     async (request, reply) => {
       const tenantId = request.auth!.tenantId;
       const ruleId = request.params.id?.trim();
@@ -107,6 +140,17 @@ export function registerPolicyRoutes(
           message: `Policy rule "${ruleId}" not found`,
         });
       }
+
+      await jobRepository.recordAuditLog({
+        tenantId,
+        actor: request.auth!.subject,
+        actorRole: request.auth!.role,
+        action: "policy.deleted",
+        resourceType: "policy_rule",
+        resourceId: ruleId,
+        outcome: "ALLOW",
+        traceId: request.traceId,
+      });
 
       return reply.code(200).send({ deleted: true });
     },

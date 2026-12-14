@@ -10,8 +10,11 @@ import {
   IdempotencyConflictError,
   type ApprovalRecord,
   type ApprovalStatus,
+  type AuditLogRecord,
+  type AuditOutcome,
   type ClaimJobParams,
   type CompleteJobParams,
+  type CreateAuditLogInput,
   type CreateJobInput,
   type CreateJobResult,
   type DecideApprovalParams,
@@ -213,6 +216,21 @@ export class SqliteJobRepository implements JobRepository {
         UNIQUE (tenant_id, server_name, tool_pattern)
       );
       CREATE INDEX IF NOT EXISTS idx_sqlite_policy_tenant ON policy_rules (tenant_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT NOT NULL PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        trace_id TEXT NULL,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sqlite_audit_tenant ON audit_logs (tenant_id, created_at);
     `);
   }
 
@@ -833,6 +851,76 @@ export class SqliteJobRepository implements JobRepository {
       .prepare(`DELETE FROM policy_rules WHERE id = ? AND tenant_id = ?`)
       .run(ruleId, tenantId);
     return Number(info.changes) === 1;
+  }
+
+  async recordAuditLog(input: CreateAuditLogInput): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (
+           id, tenant_id, actor, actor_role, action,
+           resource_type, resource_id, outcome, trace_id, details_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        input.tenantId,
+        input.actor,
+        input.actorRole,
+        input.action,
+        input.resourceType,
+        input.resourceId,
+        input.outcome,
+        input.traceId ?? null,
+        JSON.stringify(input.details ?? {}),
+        nowIso(),
+      );
+  }
+
+  async listAuditLogs(
+    tenantId: string,
+    options: { action?: string; limit?: number } = {},
+  ): Promise<AuditLogRecord[]> {
+    const limit = Math.min(200, Math.max(1, Math.round(options.limit ?? 50)));
+    const action = options.action?.trim();
+    const rows = (
+      action
+        ? this.db
+            .prepare(
+              `SELECT * FROM audit_logs WHERE tenant_id = ? AND action = ? ORDER BY created_at DESC LIMIT ?`,
+            )
+            .all(tenantId, action, limit)
+        : this.db
+            .prepare(
+              `SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?`,
+            )
+            .all(tenantId, limit)
+    ) as Array<{
+      id: string;
+      tenant_id: string;
+      actor: string;
+      actor_role: string;
+      action: string;
+      resource_type: string;
+      resource_id: string;
+      outcome: AuditOutcome;
+      trace_id: string | null;
+      details_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      tenantId: row.tenant_id,
+      actor: row.actor,
+      actorRole: row.actor_role,
+      action: row.action,
+      resourceType: row.resource_type,
+      resourceId: row.resource_id,
+      outcome: row.outcome,
+      traceId: row.trace_id,
+      details: JSON.parse(row.details_json) as Record<string, unknown>,
+      createdAt: row.created_at,
+    }));
   }
 
   private getByIdempotencyKeySync(

@@ -44,6 +44,7 @@ test.after(async () => {
 });
 
 async function cleanupTenant(tenantId: string): Promise<void> {
+  await mysqlPool.execute("DELETE FROM audit_logs WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM policy_rules WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM outbox_events WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM approvals WHERE tenant_id = ?", [tenantId]);
@@ -69,10 +70,12 @@ test("Dynamic policy CRUD hot-reloads on /mcp (block, ALLOW override, delete, an
     await cleanupTenant(tenantB);
   });
 
-  const tokenA = (await authService.issueTokenPair({ tenantId: tenantA, subject: "admin-a" }))
-    .accessToken;
-  const tokenB = (await authService.issueTokenPair({ tenantId: tenantB, subject: "admin-b" }))
-    .accessToken;
+  const tokenA = (
+    await authService.issueTokenPair({ tenantId: tenantA, subject: "admin-a", role: "admin" })
+  ).accessToken;
+  const tokenB = (
+    await authService.issueTokenPair({ tenantId: tenantB, subject: "admin-b", role: "admin" })
+  ).accessToken;
 
   // 1. Add hot-reload REQUIRE_APPROVAL rule for Tenant A on readonly-local:system_info
   const createRule = await app.inject({
@@ -214,8 +217,9 @@ test("SQLite Lite mode supports dynamic policy upsert, listing, and deletion", a
     sqliteRepo.close();
   });
 
-  const token = (await liteAuth.issueTokenPair({ tenantId: "lite-pol", subject: "dev" }))
-    .accessToken;
+  const token = (
+    await liteAuth.issueTokenPair({ tenantId: "lite-pol", subject: "dev", role: "admin" })
+  ).accessToken;
 
   const created = await app.inject({
     method: "POST",

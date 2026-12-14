@@ -15,6 +15,7 @@ import type { RateLimiter } from "./ratelimit/token-bucket.js";
 import type { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerArtifactRoutes } from "./routes/artifacts.js";
+import { registerAuditRoutes } from "./routes/audit.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerDashboardRoute } from "./routes/dashboard.js";
 import { registerJobRoutes } from "./routes/jobs.js";
@@ -87,6 +88,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deps.rateLimiter,
     );
     registerApprovalRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
+    registerAuditRoutes(app, deps.jobRepository, deps.authService);
     registerPolicyRoutes(app, deps.jobRepository, deps.authService, deps.policyEngine);
     registerMetricsRoutes(app, {
       authService: deps.authService,

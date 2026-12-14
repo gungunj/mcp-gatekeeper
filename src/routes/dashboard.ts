@@ -219,7 +219,7 @@ const DASHBOARD_HTML = `<!doctype html>
         const pair = await api("/api/auth/token", {
           method: "POST",
           headers: { "x-api-key": apiKey },
-          body: JSON.stringify({ tenantId, subject }),
+          body: JSON.stringify({ tenantId, subject, role: "admin" }),
         });
         accessToken = pair.accessToken;
         document.getElementById("statusText").textContent = "Connected as " + tenantId + " (" + subject + ")";

@@ -4,10 +4,18 @@ import type { AppConfig } from "../config.js";
 import type { TokenRevocationStore } from "./revocation.js";
 
 export type TokenKind = "access" | "refresh";
+export type UserRole = "agent" | "approver" | "admin";
+
+const VALID_ROLES = new Set<UserRole>(["agent", "approver", "admin"]);
+
+export function isValidUserRole(value: unknown): value is UserRole {
+  return typeof value === "string" && VALID_ROLES.has(value as UserRole);
+}
 
 export interface AuthClaims {
   tenantId: string;
   subject: string;
+  role: UserRole;
   jti: string;
   tokenType: TokenKind;
   exp: number;
@@ -16,6 +24,7 @@ export interface AuthClaims {
 
 export interface TokenPair {
   tokenType: "Bearer";
+  role: UserRole;
   accessToken: string;
   refreshToken: string;
   expiresIn: number;
@@ -67,17 +76,24 @@ export class JwtAuthService {
     return timingSafeEqual(provided, this.tokenIssueApiKey);
   }
 
-  async issueTokenPair(params: { tenantId: string; subject: string }): Promise<TokenPair> {
+  async issueTokenPair(params: {
+    tenantId: string;
+    subject: string;
+    role?: UserRole;
+  }): Promise<TokenPair> {
+    const role: UserRole = params.role ?? "agent";
     const [accessToken, refreshToken] = await Promise.all([
       this.signToken({
         tenantId: params.tenantId,
         subject: params.subject,
+        role,
         tokenType: "access",
         ttlSec: this.accessTokenTtlSec,
       }),
       this.signToken({
         tenantId: params.tenantId,
         subject: params.subject,
+        role,
         tokenType: "refresh",
         ttlSec: this.refreshTokenTtlSec,
       }),
@@ -85,6 +101,7 @@ export class JwtAuthService {
 
     return {
       tokenType: "Bearer",
+      role,
       accessToken,
       refreshToken,
       expiresIn: this.accessTokenTtlSec,
@@ -106,6 +123,7 @@ export class JwtAuthService {
 
     const tenantId = typeof payload.tenant_id === "string" ? payload.tenant_id : "";
     const subject = typeof payload.sub === "string" ? payload.sub : "";
+    const role: UserRole = isValidUserRole(payload.role) ? payload.role : "agent";
     const jti = typeof payload.jti === "string" ? payload.jti : "";
     const tokenType = payload.token_type;
     const exp = typeof payload.exp === "number" ? payload.exp : 0;
@@ -127,6 +145,7 @@ export class JwtAuthService {
     return {
       tenantId,
       subject,
+      role,
       jti,
       tokenType,
       exp,
@@ -153,6 +172,7 @@ export class JwtAuthService {
     return this.issueTokenPair({
       tenantId: claims.tenantId,
       subject: claims.subject,
+      role: claims.role,
     });
   }
 
@@ -184,11 +204,13 @@ export class JwtAuthService {
   private async signToken(params: {
     tenantId: string;
     subject: string;
+    role: UserRole;
     tokenType: TokenKind;
     ttlSec: number;
   }): Promise<string> {
     return new SignJWT({
       tenant_id: params.tenantId,
+      role: params.role,
       token_type: params.tokenType,
     })
       .setProtectedHeader({ alg: "HS256" })

@@ -424,6 +424,24 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         if (created.created && job.status === "QUEUED" && deps.wakeupNotifier) {
           await deps.wakeupNotifier.notify(job.id);
         }
+        if (created.created) {
+          await deps.jobRepository.recordAuditLog({
+            tenantId,
+            actor: request.auth!.subject,
+            actorRole: request.auth!.role,
+            action: "mcp.tool.called",
+            resourceType: "job",
+            resourceId: job.id,
+            outcome: job.status === "PENDING_APPROVAL" ? "PAUSED" : "ALLOW",
+            traceId: request.traceId,
+            details: {
+              serverName: parsedTarget.serverName,
+              toolName: parsedTarget.toolName,
+              policyRule: policy.policyRule,
+              approvalId,
+            },
+          });
+        }
       } catch (err) {
         if (err instanceof IdempotencyConflictError) {
           return reply.code(409).send(

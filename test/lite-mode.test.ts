@@ -87,7 +87,7 @@ test("Zero-config SQLite + in-memory mode runs full MCP gateway without MySQL or
     method: "POST",
     url: "/api/auth/token",
     headers: { "x-api-key": config.auth.tokenIssueApiKey },
-    payload: { tenantId: "lite-tenant", subject: "local-dev" },
+    payload: { tenantId: "lite-tenant", subject: "local-dev", role: "admin" },
   });
   assert.equal(tokenRes.statusCode, 200);
   const accessToken = tokenRes.json().accessToken as string;

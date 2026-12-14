@@ -52,6 +52,7 @@ test.after(async () => {
 });
 
 async function cleanupTenant(tenantId: string): Promise<void> {
+  await mysqlPool.execute("DELETE FROM audit_logs WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM outbox_events WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM approvals WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM mcp_jobs WHERE tenant_id = ?", [tenantId]);
@@ -143,12 +144,17 @@ test("Full headless approval loop: /mcp pauses -> Outbox Webhook -> REST approve
   });
 
   await worker.start();
-  const agentToken = (await authService.issueTokenPair({ tenantId, subject: "agent-1" }))
+  const agentToken = (await authService.issueTokenPair({ tenantId, subject: "agent-1", role: "agent" }))
     .accessToken;
-  const reviewerToken = (await authService.issueTokenPair({ tenantId, subject: "reviewer-alice" }))
-    .accessToken;
+  const reviewerToken = (
+    await authService.issueTokenPair({ tenantId, subject: "reviewer-alice", role: "approver" })
+  ).accessToken;
   const otherToken = (
-    await authService.issueTokenPair({ tenantId: otherTenant, subject: "other-reviewer" })
+    await authService.issueTokenPair({
+      tenantId: otherTenant,
+      subject: "other-reviewer",
+      role: "approver",
+    })
   ).accessToken;
 
   // 1. High-risk MCP call pauses immediately with PENDING_APPROVAL and frozen queuedAt
@@ -254,8 +260,9 @@ test("Rejected approval transitions job to REJECTED and worker never runs it", a
     await cleanupTenant(tenantId);
   });
 
-  const reviewerToken = (await authService.issueTokenPair({ tenantId, subject: "sec-ops" }))
-    .accessToken;
+  const reviewerToken = (
+    await authService.issueTokenPair({ tenantId, subject: "sec-ops", role: "approver" })
+  ).accessToken;
 
   const created = await jobRepository.createIdempotent({
     tenantId,

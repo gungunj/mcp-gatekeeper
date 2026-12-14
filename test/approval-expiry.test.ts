@@ -111,8 +111,9 @@ test("MySQL POST /api/approvals/:id/decision blocks late approval inline with 40
 
   await delay(140);
 
-  const token = (await authService.issueTokenPair({ tenantId, subject: "late-reviewer" }))
-    .accessToken;
+  const token = (
+    await authService.issueTokenPair({ tenantId, subject: "late-reviewer", role: "approver" })
+  ).accessToken;
 
   const lateApprove = await app.inject({
     method: "POST",

@@ -24,7 +24,7 @@ echo "=== [2/6] Mint Tenant JWT (tenant=${TENANT_ID}) ==="
 TOKEN_JSON=$(curl -fsS -X POST "${BASE_URL}/api/auth/token" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${API_KEY}" \
-  -d "{\"tenantId\":\"${TENANT_ID}\",\"subject\":\"demo-operator\"}")
+  -d "{\"tenantId\":\"${TENANT_ID}\",\"subject\":\"demo-operator\",\"role\":\"admin\"}")
 ACCESS_TOKEN=$(echo "${TOKEN_JSON}" | json_get "accessToken")
 echo "Minted Bearer access token (${#ACCESS_TOKEN} chars)."
 echo ""

@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { AuthError, type AuthClaims, type JwtAuthService } from "./jwt.js";
+import { AuthError, type AuthClaims, type JwtAuthService, type UserRole } from "./jwt.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -39,6 +39,39 @@ export function createRequireAuthPreHandler(authService: JwtAuthService) {
         });
       }
       throw err;
+    }
+  };
+}
+
+export type RbacDeniedHook = (params: {
+  request: FastifyRequest;
+  requiredRoles: UserRole[];
+}) => Promise<void> | void;
+
+/**
+ * Fastify preHandler enforcing RBAC role separation (e.g., preventing an `agent`
+ * token from self-approving its own high-risk tool calls or mutating policies).
+ */
+export function createRequireRolePreHandler(
+  allowedRoles: UserRole[],
+  onDenied?: RbacDeniedHook,
+) {
+  const allowedSet = new Set<UserRole>(allowedRoles);
+  return async function requireRole(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const auth = request.auth;
+    if (!auth) {
+      return reply.code(401).send({
+        error: "UNAUTHORIZED",
+        message: "Authentication required",
+      });
+    }
+
+    if (!allowedSet.has(auth.role)) {
+      await onDenied?.({ request, requiredRoles: allowedRoles });
+      return reply.code(403).send({
+        error: "FORBIDDEN",
+        message: `Role "${auth.role}" is not permitted; requires one of: ${allowedRoles.join(", ")}`,
+      });
     }
   };
 }

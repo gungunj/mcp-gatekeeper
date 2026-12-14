@@ -44,6 +44,7 @@ test.after(async () => {
 });
 
 async function cleanupTenant(tenantId: string): Promise<void> {
+  await mysqlPool.execute("DELETE FROM audit_logs WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM approvals WHERE tenant_id = ?", [tenantId]);
   await mysqlPool.execute("DELETE FROM mcp_jobs WHERE tenant_id = ?", [tenantId]);
 }

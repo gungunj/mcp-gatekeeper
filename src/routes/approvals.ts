@@ -1,6 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { JwtAuthService } from "../auth/jwt.js";
-import { createRequireAuthPreHandler } from "../auth/middleware.js";
+import {
+  createRequireAuthPreHandler,
+  createRequireRolePreHandler,
+} from "../auth/middleware.js";
 import {
   ApprovalAlreadyDecidedError,
   ApprovalNotFoundError,
@@ -22,10 +25,28 @@ export function registerApprovalRoutes(
   wakeupNotifier?: JobWakeupNotifier,
 ): void {
   const requireAuth = createRequireAuthPreHandler(authService);
+  const requireApprover = createRequireRolePreHandler(
+    ["approver", "admin"],
+    async ({ request, requiredRoles }) => {
+      const auth = request.auth;
+      if (!auth) return;
+      await jobRepository.recordAuditLog({
+        tenantId: auth.tenantId,
+        actor: auth.subject,
+        actorRole: auth.role,
+        action: "rbac.denied",
+        resourceType: "approval",
+        resourceId: (request.params as { id?: string })?.id ?? "list",
+        outcome: "DENY",
+        traceId: request.traceId,
+        details: { requiredRoles, method: request.method, path: request.url },
+      });
+    },
+  );
 
   app.get<{ Querystring: { status?: string } }>(
     "/api/approvals",
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, requireApprover] },
     async (request, reply) => {
       const tenantId = request.auth!.tenantId;
       const rawStatus = request.query.status?.trim().toUpperCase();
@@ -48,7 +69,7 @@ export function registerApprovalRoutes(
 
   app.post<{ Params: { id: string } }>(
     "/api/approvals/:id/decision",
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, requireApprover] },
     async (request, reply) => {
       const tenantId = request.auth!.tenantId;
       const decidedBy = request.auth!.subject;
@@ -102,6 +123,18 @@ export function registerApprovalRoutes(
         if (rawDecision === "APPROVED" && result.job.status === "QUEUED" && wakeupNotifier) {
           await wakeupNotifier.notify(result.job.id);
         }
+
+        await jobRepository.recordAuditLog({
+          tenantId,
+          actor: decidedBy,
+          actorRole: request.auth!.role,
+          action: "approval.decided",
+          resourceType: "approval",
+          resourceId: approvalId,
+          outcome: rawDecision,
+          traceId: request.traceId,
+          details: { jobId: result.job.id, reason },
+        });
 
         return reply.code(200).send(result);
       } catch (err) {
