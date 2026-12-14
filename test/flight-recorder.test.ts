@@ -6,6 +6,8 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createBuiltinReadonlyServerConfig } from "../src/mcp/upstream.js";
+import { exportRecording } from "../src/recorder/export.js";
+import { replayRecording } from "../src/recorder/replay.js";
 import { FlightRecorderStore } from "../src/recorder/store.js";
 import { StdioFlightProxy } from "../src/recorder/wrap.js";
 
@@ -186,4 +188,67 @@ test("StdioFlightProxy transparently records MCP calls, enforces opt-in guard/tr
   assert.equal(stats.totalCalls, 6);
   assert.equal(stats.blockedCount, 2);
   assert.ok(stats.totalSavedChars > 0);
+});
+
+test("replayRecording re-executes live stdio tool with optional arg overrides and exportRecording scrubs secrets", async (t) => {
+  const dbPath = path.join(os.tmpdir(), `mcp-replay-${randomUUID().slice(0, 8)}.db`);
+  t.after(() => {
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+  });
+
+  const builtin = createBuiltinReadonlyServerConfig("readonly-local");
+  const store = new FlightRecorderStore(dbPath);
+  t.after(() => store.close());
+
+  const original = store.record({
+    sessionId: "sess-1",
+    serverName: "readonly-local",
+    command: builtin.command,
+    args: builtin.args ?? [],
+    cwd: process.cwd(),
+    toolName: "echo_delayed",
+    arguments: { message: "hello-v1", delayMs: 5 },
+    response: { content: [{ type: "text", text: "hello-v1" }] },
+    status: "OK",
+    durationMs: 10,
+    requestChars: 40,
+    responseChars: 40,
+  });
+
+  // 1. Replay with modified arguments
+  const result = await replayRecording(store, original.id.slice(0, 8), {
+    overrideArgs: { message: "hello-v2-debug", delayMs: 5 },
+  });
+  assert.equal(result.replayed.status, "OK");
+  assert.equal(result.replayed.replayOfId, original.id);
+  assert.equal(result.changed, true);
+  assert.match(JSON.stringify(result.replayed.response), /hello-v2-debug/);
+
+  // 2. Sanitized Markdown & JSON export scrubs any raw secret before sharing
+  const leaky = store.record({
+    sessionId: "sess-2",
+    serverName: "prod-api",
+    command: "node",
+    args: ["server.js"],
+    cwd: process.cwd(),
+    toolName: "debug_env",
+    arguments: { token: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234567890" },
+    response: { text: "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE" },
+    status: "OK",
+    durationMs: 5,
+    requestChars: 80,
+    responseChars: 40,
+  });
+
+  const md = exportRecording(leaky, "md");
+  assert.match(md, /# MCP Flight Recording/);
+  assert.match(md, /mcp-gatekeeper replay/);
+  assert.doesNotMatch(md, /AKIAIOSFODNN7EXAMPLE/);
+  assert.doesNotMatch(md, /eyJhbGciOiJIUzI1NiJ9/);
+
+  const jsonExport = exportRecording(leaky, "json");
+  assert.match(jsonExport, /mcp-gatekeeper\.flight-recording\.v1/);
+  assert.doesNotMatch(jsonExport, /AKIAIOSFODNN7EXAMPLE/);
 });

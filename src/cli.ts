@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import { runInit } from "./cli/init.js";
 import { startGateway } from "./index.js";
+import { exportRecording } from "./recorder/export.js";
+import { replayRecording } from "./recorder/replay.js";
+import {
+  DEFAULT_FLIGHT_DB_PATH,
+  FlightRecorderStore,
+  type RecordingStatus,
+} from "./recorder/store.js";
+import { StdioFlightProxy } from "./recorder/wrap.js";
 
 function readFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -8,18 +16,33 @@ function readFlagValue(args: string[], flag: string): string | undefined {
   return args[idx + 1];
 }
 
+function readIntFlag(args: string[], flag: string): number | undefined {
+  const raw = readFlagValue(args, flag);
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid positive integer for ${flag}: ${raw}`);
+  }
+  return parsed;
+}
+
 function printHelp(): void {
   console.log(
-    `MCP-Gatekeeper — The runtime firewall for MCP\n\n` +
+    `MCP-Gatekeeper — MCP Flight Recorder & Runtime Firewall\n\n` +
       `Usage:\n` +
-      `  mcp-gatekeeper [start] [--mysql]          Start gateway (defaults to zero-config SQLite mode)\n` +
-      `  mcp-gatekeeper init [options]             Scan mcp.json, back it up, and wrap upstreams\n\n` +
-      `Init options:\n` +
-      `  --config <path>     Path to Claude Code / Cursor mcp.json\n` +
-      `  --out <path>        Upstreams output file (default: .gatekeeper/upstreams.json)\n` +
-      `  --url <url>         Gateway MCP URL (default: http://127.0.0.1:3000/mcp)\n` +
-      `  --dry-run           Preview discovered servers without modifying any file\n` +
-      `  --keep-originals    Keep original mcpServers entries alongside mcp-gatekeeper\n`,
+      `  mcp-gatekeeper wrap [opts] -- <cmd> [args]  Wrap any stdio MCP server & record every call\n` +
+      `  mcp-gatekeeper logs [opts]                  List recorded MCP calls from Flight Recorder\n` +
+      `  mcp-gatekeeper replay <id> [--args '{}']    Replay a recorded call (optionally editing args)\n` +
+      `  mcp-gatekeeper export <id> [--format md]    Export a DLP-sanitized bug report (md|json)\n` +
+      `  mcp-gatekeeper ui [--port 3000]             Launch local Flight Recorder & Firewall console\n` +
+      `  mcp-gatekeeper [start] [--mysql]            Start full gateway (defaults to SQLite mode)\n` +
+      `  mcp-gatekeeper init [opts]                  Scan mcp.json, back it up, and wrap upstreams\n\n` +
+      `Wrap options:\n` +
+      `  --name <server>       Logical server name in recordings\n` +
+      `  --db <path>           Flight Recorder SQLite path (default: ${DEFAULT_FLIGHT_DB_PATH})\n` +
+      `  --truncate <chars>    Opt-in 60/40 truncation for oversized tool outputs\n` +
+      `  --guard               Opt-in SSRF/RCE hard block before forwarding to child\n` +
+      `  --loop-limit <n>      Opt-in hard brake after N identical consecutive calls\n`,
   );
 }
 
@@ -27,8 +50,139 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const subcommand = args[0];
 
-  if (args.includes("--help") || args.includes("-h")) {
-    printHelp();
+  if (!subcommand || args.includes("--help") || args.includes("-h")) {
+    if (subcommand === "wrap") {
+      // Allow child command's own --help after `--`
+      const sep = args.indexOf("--");
+      if (sep === -1 || args.indexOf("--help") < sep) {
+        printHelp();
+        return;
+      }
+    } else if (args.includes("--help") || args.includes("-h")) {
+      printHelp();
+      return;
+    }
+  }
+
+  if (subcommand === "wrap") {
+    const sep = args.indexOf("--");
+    if (sep === -1 || sep === args.length - 1) {
+      throw new Error(
+        `Usage: mcp-gatekeeper wrap [--name <name>] [--truncate <chars>] [--guard] -- <command> [args...]`,
+      );
+    }
+    const wrapFlags = args.slice(1, sep);
+    const childCmd = args[sep + 1]!;
+    const childArgs = args.slice(sep + 2);
+
+    const proxy = new StdioFlightProxy({
+      serverName: readFlagValue(wrapFlags, "--name"),
+      command: childCmd,
+      args: childArgs,
+      dbPath: readFlagValue(wrapFlags, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH,
+      truncateChars: readIntFlag(wrapFlags, "--truncate") ?? null,
+      guard: wrapFlags.includes("--guard"),
+      loopLimit: readIntFlag(wrapFlags, "--loop-limit") ?? null,
+    });
+
+    process.on("SIGINT", () => proxy.stop());
+    process.on("SIGTERM", () => proxy.stop());
+
+    const exitCode = await proxy.start();
+    process.exit(exitCode);
+  }
+
+  if (subcommand === "logs") {
+    const dbPath =
+      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
+    const store = new FlightRecorderStore(dbPath);
+    try {
+      const records = store.list({
+        serverName: readFlagValue(args, "--server"),
+        toolName: readFlagValue(args, "--tool"),
+        status: readFlagValue(args, "--status") as RecordingStatus | undefined,
+        search: readFlagValue(args, "--search"),
+        limit: readIntFlag(args, "--limit") ?? 25,
+      });
+
+      if (args.includes("--json")) {
+        console.log(JSON.stringify(records, null, 2));
+        return;
+      }
+
+      const stats = store.getStats();
+      console.log(
+        `MCP Flight Recorder (${dbPath}) — ${stats.totalCalls} calls | ` +
+          `${stats.errorCount} errors | ${stats.blockedCount} blocked | ~${stats.totalEstTokens} tokens (saved ~${stats.estSavedTokens})\n`,
+      );
+      if (records.length === 0) {
+        console.log("No recordings yet. Wrap an MCP server with: mcp-gatekeeper wrap -- <cmd>");
+        return;
+      }
+      for (const r of records) {
+        const flags = [
+          r.loopWarning ? "LOOP" : "",
+          r.savedChars > 0 ? `-${r.savedChars}c` : "",
+          r.dlpRedactions > 0 ? `DLP:${r.dlpRedactions}` : "",
+          r.replayOfId ? "REPLAY" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        console.log(
+          `${r.id.slice(0, 8)}  ${r.status.padEnd(13)}  ${String(r.durationMs + "ms").padStart(6)}  ` +
+            `~${String(r.estTokens).padStart(5)}tok  ${r.serverName}__${r.toolName}` +
+            (flags ? `  [${flags}]` : ""),
+        );
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (subcommand === "replay") {
+    const targetId = args[1];
+    if (!targetId) {
+      throw new Error("Usage: mcp-gatekeeper replay <recording-id> [--args '{\"key\":\"val\"}']");
+    }
+    const dbPath =
+      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
+    const rawArgs = readFlagValue(args, "--args");
+    const overrideArgs = rawArgs ? (JSON.parse(rawArgs) as Record<string, unknown>) : undefined;
+
+    const store = new FlightRecorderStore(dbPath);
+    try {
+      const result = await replayRecording(store, targetId, { overrideArgs });
+      console.log(
+        `Replayed ${result.original.id.slice(0, 8)} -> ${result.replayed.id.slice(0, 8)} ` +
+          `(${result.replayed.status}, ${result.replayed.durationMs}ms, changed=${result.changed})`,
+      );
+      console.log(JSON.stringify(result.replayed.response ?? result.replayed.errorMessage, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (subcommand === "export") {
+    const targetId = args[1];
+    if (!targetId) {
+      throw new Error("Usage: mcp-gatekeeper export <recording-id> [--format md|json]");
+    }
+    const dbPath =
+      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
+    const format = (readFlagValue(args, "--format") || "md").toLowerCase() === "json" ? "json" : "md";
+
+    const store = new FlightRecorderStore(dbPath);
+    try {
+      const rec = store.getById(targetId);
+      if (!rec) {
+        throw new Error(`Flight recording "${targetId}" not found in ${dbPath}`);
+      }
+      console.log(exportRecording(rec, format));
+    } finally {
+      store.close();
+    }
     return;
   }
 
@@ -64,6 +218,16 @@ async function main(): Promise<void> {
         `  Updated   : ${result.configPath}\n\n` +
         `Next: run "mcp-gatekeeper" (or "pnpm run start:lite") to start the firewall.\n`,
     );
+    return;
+  }
+
+  if (subcommand === "ui") {
+    const port = readFlagValue(args, "--port");
+    if (port) process.env.PORT = port;
+    const dbPath = readFlagValue(args, "--db");
+    if (dbPath) process.env.FLIGHT_DB_PATH = dbPath;
+    process.env.STORAGE_MODE = "sqlite";
+    await startGateway();
     return;
   }
 
