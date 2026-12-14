@@ -1,6 +1,6 @@
 # MCP-Gatekeeper
 
-**The MCP Flight Recorder & Runtime Firewall — record, inspect, replay, and debug every MCP tool call locally in 5 seconds, or run as a production security gateway with human approvals, crash recovery, and 78% token savings.**
+**MCP tool call proxy and security gateway — record, replay, approve high-risk calls, and automatically compress oversized outputs.**
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -33,7 +33,7 @@ Most MCP security tools stop at **pre-run static linting** (scanning `mcp.json` 
 
 ---
 
-## 5-Second Flight Recorder, Security Doctor & Token Compressor
+## Quickstart: Config Doctor, Call Recording & Schema Compression
 
 Audit your existing Claude Code / Cursor `mcp.json` for **plaintext secrets, unpinned `@latest` packages, and Context Window Token Tax** in 1 second:
 
@@ -56,7 +56,7 @@ mcp-gatekeeper export <id> --format md  # Export DLP-sanitized bug report
 mcp-gatekeeper ui                       # Open Flight Recorder & Firewall console
 ```
 
-## 10-Second Full Gateway Quickstart (Zero Docker / Zero MySQL / Zero Redis)
+## Local Lite Mode (Zero Docker / MySQL / Redis)
 
 Runs out of the box using Node 22's built-in `node:sqlite` + in-memory wakeup bus:
 
@@ -73,7 +73,7 @@ In a second terminal, run the 6-step live walkthrough (Health → JWT → SSE re
 pnpm run demo
 ```
 
-Then open the optional API-first console in your browser: **`http://127.0.0.1:3000/dashboard`**.
+Then open the built-in zero-dependency console at **`http://127.0.0.1:3000/dashboard`**, or launch the standalone **Next.js Console** (`http://127.0.0.1:3001`) described below.
 
 Want to wrap your existing Claude Code / Cursor `mcp.json` safely (with automatic backup)?
 
@@ -82,6 +82,36 @@ pnpm run build
 node dist/cli.js init --dry-run
 node dist/cli.js init --config /path/to/mcp.json
 ```
+
+---
+
+## Web Console (Next.js Standalone Dashboard)
+
+MCP-Gatekeeper ships with a standalone **Next.js 15 (App Router + Tailwind CSS v4)** operations console in [`web/`](./web), backed by runtime BFF proxy route handlers (`/api/[...path]`, `/mcp`, `/health`, and unbuffered SSE streaming at `/api/events/stream`) so a single build can point to any `GATEWAY_API_URL` at runtime.
+
+![MCP-Gatekeeper Next.js Dashboard — Approvals & Circuit Breakers](./docs/dashboard-overview.png)
+
+<details>
+<summary>More screenshots: Interactive MCP Playground</summary>
+
+![MCP-Gatekeeper Next.js Dashboard — MCP Playground](./docs/dashboard-playground.png)
+
+</details>
+
+- **6 Operational Modules**: Approvals & Circuit Breakers, Flight Recorder & Replay Inspector, MCP Playground (5 built-in security/policy presets + `Ctrl/⌘ + Enter`), Jobs & FTS5 Artifact Search, Dynamic Hot-Reload Policies, and Immutable Audit & OTel GenAI Traces.
+- **UX Highlights**: Live SSE status indicator, collapsible JWT session panel, clickable KPI cards with warning highlights, dark/light theme toggle, and non-blocking toast notifications.
+
+```bash
+# Development (proxies to http://127.0.0.1:3000 by default)
+pnpm --dir web install
+pnpm web:dev
+
+# Production standalone server (build once, configure GATEWAY_API_URL at runtime)
+pnpm web:build
+GATEWAY_API_URL=http://127.0.0.1:3000 pnpm web:start
+```
+
+> A zero-dependency fallback console also remains embedded in the Fastify gateway at `GET /dashboard`.
 
 ---
 
@@ -113,7 +143,7 @@ Replaying **20 sanitized MCP traffic cases × 3 trials** across read-only tools,
 
 | Metric | Measured Result |
 | :--- | :--- |
-| Automated Test Suite (`pnpm test`) | **51 / 51 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
+| Automated Test Suite (`pnpm test`) | **63 / 63 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
 | `pass@1` | **100.0%** |
 | `pass^3` (all 3 trials consistent) | **100.0%** |
 | Local read-only MCP latency | `p50 = 0.27ms`, `p95 = 11.18ms` |
@@ -148,7 +178,7 @@ pnpm db:migrate
 pnpm dev
 ```
 
-Or run the entire containerized stack (MySQL + Redis + Gateway) in one command:
+Or run the entire containerized stack (MySQL + Redis + Gateway + Next.js Dashboard on port `3001`) in one command:
 
 ```bash
 docker compose --profile full up -d --build

@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文**
 
-**MCP 飞行记录仪 & 运行时安全执行网关 — 5 秒零配置套壳录制/改参重放/脱敏导出每次 MCP 工具调用，并可无缝扩展为生产级高危审批、崩溃防重放、省 78% Token 的安全网关**
+**MCP 工具调用代理与安全网关 — 录制、回放、审批高危操作，并自动压缩超长输出**
 
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -28,7 +28,7 @@
 
 ---
 
-## 5 秒体检 & 飞行记录仪（`doctor` / `wrap --compact` / `top`）
+## 快速上手：配置体检与调用录制（`doctor` / `wrap --compact` / `top`）
 
 一条命令扫描本机 Claude Code / Cursor 的 `mcp.json`，直接给出**安全评分卡（明文密钥 / `@latest` 供应链风险 / HTTP 传输）**与**每轮对话白烧的 Context Token 账单**：
 
@@ -49,7 +49,7 @@ mcp-gatekeeper export <id> --format md  # 导出 DLP 脱敏后的排障报告
 mcp-gatekeeper ui                       # 一键拉起本地可视化回放与审批控制台
 ```
 
-## 10 秒零依赖体验完整网关（无需 Docker / MySQL / Redis）
+## 本地单机模式（无需 Docker / MySQL / Redis）
 
 使用 Node 22 内置 `node:sqlite` + 内存唤醒，一条命令直接跑起完整网关与控制台：
 
@@ -60,7 +60,37 @@ pnpm run start:lite
 pnpm run demo
 ```
 
-浏览器打开可选控制台：`http://127.0.0.1:3000/dashboard`。
+浏览器打开内置零依赖控制台：`http://127.0.0.1:3000/dashboard`，或启动下方独立的 **Next.js 控制台**（`http://127.0.0.1:3001`）。
+
+---
+
+## Web 控制台（Next.js Standalone Dashboard）
+
+项目在 [`web/`](./web) 目录下提供独立的 **Next.js 15（App Router + Tailwind CSS v4）** 运维控制台，内置运行时 BFF 代理路由（`/api/[...path]`、`/mcp`、`/health` 以及零缓冲的 `/api/events/stream` SSE 流式转发），支持一次构建并通过 `GATEWAY_API_URL` 指向任意网关实例。
+
+![MCP-Gatekeeper Next.js 控制台 — 审批队列与熔断器总览](./docs/dashboard-overview.png)
+
+<details>
+<summary>展开查看更多截图：交互式 MCP Playground</summary>
+
+![MCP-Gatekeeper Next.js 控制台 — MCP Playground](./docs/dashboard-playground.png)
+
+</details>
+
+- **六大运维模块**：Approvals & Circuit Breakers（待审批队列与熔断器卡片）、Flight Recorder（录制时间线与改参重放）、MCP Playground（5 组安全/风控预设 + `Ctrl/⌘ + Enter` 快捷发送）、Jobs & FTS5 Search（任务筛选与行级全文检索）、Dynamic Policies（热重载策略）、Audit & OTel Traces（不可变审计日志与耗时分布）。
+- **交互体验**：实时 SSE 状态脉动指示、可折叠 JWT 会话面板、可点击 KPI 警示卡片、亮/暗主题切换与非阻塞 Toast 提示。
+
+```bash
+# 本地开发（默认代理至 http://127.0.0.1:3000）
+pnpm --dir web install
+pnpm web:dev
+
+# 生产 Standalone 启动（支持运行时通过 GATEWAY_API_URL 指定网关）
+pnpm web:build
+GATEWAY_API_URL=http://127.0.0.1:3000 pnpm web:start
+```
+
+> Fastify 网关内置的零依赖兜底控制台仍保留在 `GET /dashboard`。
 
 ---
 
@@ -105,7 +135,7 @@ cp .env.example .env
 docker compose up -d --wait
 pnpm db:migrate
 pnpm dev
-# 或一键容器化拉起完整栈（MySQL + Redis + Gateway）：
+# 或一键容器化拉起完整栈（MySQL + Redis + Gateway + Next.js Dashboard 3001 端口）：
 docker compose --profile full up -d --build
 ```
 
