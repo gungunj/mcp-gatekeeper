@@ -24,7 +24,9 @@ import {
   type JobWithApproval,
   type RenewLeaseParams,
   type TenantMetricsSummary,
+  type UpsertPolicyRuleInput,
 } from "../jobs/repository.js";
+import type { PolicyAction, StoredPolicyRule } from "../policy/tool-policy.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -198,6 +200,19 @@ export class SqliteJobRepository implements JobRepository {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS policy_rules (
+        id TEXT NOT NULL PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        server_name TEXT NOT NULL,
+        tool_pattern TEXT NOT NULL,
+        action TEXT NOT NULL DEFAULT 'REQUIRE_APPROVAL',
+        policy_rule TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (tenant_id, server_name, tool_pattern)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sqlite_policy_tenant ON policy_rules (tenant_id, created_at);
     `);
   }
 
@@ -745,6 +760,79 @@ export class SqliteJobRepository implements JobRepository {
         createdAt: row.created_at,
       })),
     };
+  }
+
+  async listPolicyRules(tenantId: string): Promise<StoredPolicyRule[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM policy_rules WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200`)
+      .all(tenantId) as Array<{
+      id: string;
+      tenant_id: string;
+      server_name: string;
+      tool_pattern: string;
+      action: PolicyAction;
+      policy_rule: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      tenantId: row.tenant_id,
+      serverName: row.server_name,
+      toolPattern: row.tool_pattern,
+      action: row.action,
+      policyRule: row.policy_rule,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  async upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule> {
+    const id = randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO policy_rules (id, tenant_id, server_name, tool_pattern, action, policy_rule, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, server_name, tool_pattern) DO UPDATE SET
+           action = excluded.action,
+           policy_rule = excluded.policy_rule,
+           updated_at = excluded.updated_at`,
+      )
+      .run(id, input.tenantId, input.serverName, input.toolPattern, input.action, input.policyRule, ts, ts);
+
+    const row = this.db
+      .prepare(
+        `SELECT * FROM policy_rules WHERE tenant_id = ? AND server_name = ? AND tool_pattern = ? LIMIT 1`,
+      )
+      .get(input.tenantId, input.serverName, input.toolPattern) as unknown as {
+      id: string;
+      tenant_id: string;
+      server_name: string;
+      tool_pattern: string;
+      action: PolicyAction;
+      policy_rule: string;
+      created_at: string;
+      updated_at: string;
+    };
+
+    return {
+      id: row.id,
+      tenantId: row.tenant_id,
+      serverName: row.server_name,
+      toolPattern: row.tool_pattern,
+      action: row.action,
+      policyRule: row.policy_rule,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean> {
+    const info = this.db
+      .prepare(`DELETE FROM policy_rules WHERE id = ? AND tenant_id = ?`)
+      .run(ruleId, tenantId);
+    return Number(info.changes) === 1;
   }
 
   private getByIdempotencyKeySync(

@@ -399,7 +399,12 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         10_000,
       );
 
-      const policy = policyEngine.evaluate(parsedTarget.serverName, parsedTarget.toolName);
+      const tenantRules = await deps.jobRepository.listPolicyRules(tenantId);
+      const policy = policyEngine.evaluate(
+        parsedTarget.serverName,
+        parsedTarget.toolName,
+        tenantRules,
+      );
 
       let job: JobRecord;
       let approvalId: string | null = null;

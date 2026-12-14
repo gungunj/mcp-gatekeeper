@@ -209,7 +209,7 @@ test("Slow MCP call hands off async job_id and supports tenant-isolated SSE disc
     repository: jobRepository,
     handler: createMcpJobHandler(upstreamRegistry),
     wakeupSubscriber: new RedisJobWakeupSubscriber(config.redisUrl, channel),
-    pollIntervalMs: 10_000,
+    pollIntervalMs: 200,
     tenantId,
   });
 

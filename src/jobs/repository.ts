@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type mysql from "mysql2/promise";
+import type { PolicyAction, StoredPolicyRule } from "../policy/tool-policy.js";
 import { computeJobRequestHash } from "./hash.js";
 
 export type JobStatus =
@@ -167,6 +168,14 @@ export interface FailJobParams {
 
 export type FailJobOutcome = "REQUEUED" | "FAILED" | "STALE";
 
+export interface UpsertPolicyRuleInput {
+  tenantId: string;
+  serverName: string;
+  toolPattern: string;
+  action: PolicyAction;
+  policyRule: string;
+}
+
 export interface JobRepository {
   createIdempotent(input: CreateJobInput): Promise<CreateJobResult>;
   getById(tenantId: string, jobId: string): Promise<JobWithApproval | null>;
@@ -179,6 +188,9 @@ export interface JobRepository {
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
   expirePendingApprovals(limit?: number): Promise<number>;
   getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary>;
+  listPolicyRules(tenantId: string): Promise<StoredPolicyRule[]>;
+  upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule>;
+  deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean>;
 }
 
 interface JobRow extends mysql.RowDataPacket {
@@ -216,6 +228,17 @@ interface ApprovalRow extends mysql.RowDataPacket {
   decision_reason: string | null;
   decided_at: Date | string | null;
   expires_at: Date | string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface PolicyRuleRow extends mysql.RowDataPacket {
+  id: string;
+  tenant_id: string;
+  server_name: string;
+  tool_pattern: string;
+  action: PolicyAction;
+  policy_rule: string;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -874,5 +897,61 @@ export class MysqlJobRepository implements JobRepository {
         createdAt: toIsoString(row.created_at)!,
       })),
     };
+  }
+
+  async listPolicyRules(tenantId: string): Promise<StoredPolicyRule[]> {
+    const [rows] = await this.pool.query<PolicyRuleRow[]>(
+      `SELECT * FROM policy_rules WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      tenantId: row.tenant_id,
+      serverName: row.server_name,
+      toolPattern: row.tool_pattern,
+      action: row.action,
+      policyRule: row.policy_rule,
+      createdAt: toIsoString(row.created_at)!,
+      updatedAt: toIsoString(row.updated_at)!,
+    }));
+  }
+
+  async upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule> {
+    const id = randomUUID();
+    await this.pool.execute(
+      `INSERT INTO policy_rules (id, tenant_id, server_name, tool_pattern, action, policy_rule)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         action = VALUES(action),
+         policy_rule = VALUES(policy_rule),
+         updated_at = CURRENT_TIMESTAMP(3)`,
+      [id, input.tenantId, input.serverName, input.toolPattern, input.action, input.policyRule],
+    );
+
+    const [rows] = await this.pool.query<PolicyRuleRow[]>(
+      `SELECT * FROM policy_rules
+       WHERE tenant_id = ? AND server_name = ? AND tool_pattern = ?
+       LIMIT 1`,
+      [input.tenantId, input.serverName, input.toolPattern],
+    );
+    const row = rows[0]!;
+    return {
+      id: row.id,
+      tenantId: row.tenant_id,
+      serverName: row.server_name,
+      toolPattern: row.tool_pattern,
+      action: row.action,
+      policyRule: row.policy_rule,
+      createdAt: toIsoString(row.created_at)!,
+      updatedAt: toIsoString(row.updated_at)!,
+    };
+  }
+
+  async deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean> {
+    const [result] = await this.pool.execute<mysql.ResultSetHeader>(
+      `DELETE FROM policy_rules WHERE id = ? AND tenant_id = ?`,
+      [ruleId, tenantId],
+    );
+    return result.affectedRows === 1;
   }
 }

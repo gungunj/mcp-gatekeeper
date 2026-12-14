@@ -15,6 +15,7 @@ import { registerDashboardRoute } from "./routes/dashboard.js";
 import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
+import { registerPolicyRoutes } from "./routes/policies.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
 export interface HealthDependencies {
@@ -76,6 +77,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deps.rateLimiter,
     );
     registerApprovalRoutes(app, deps.jobRepository, deps.authService, deps.wakeupNotifier);
+    registerPolicyRoutes(app, deps.jobRepository, deps.authService, deps.policyEngine);
     registerMetricsRoutes(app, {
       authService: deps.authService,
       jobRepository: deps.jobRepository,

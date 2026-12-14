@@ -84,6 +84,24 @@ const DASHBOARD_HTML = `<!doctype html>
     </section>
 
     <section class="card">
+      <h2 style="margin-top:0;font-size:16px">Dynamic Policy Rules (Hot-Reload)</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <input id="polServer" placeholder="Server (e.g. * or prod-db)" value="*" />
+        <input id="polPattern" placeholder="Tool pattern (e.g. send_*)" />
+        <select id="polAction" style="padding:8px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:13px">
+          <option value="REQUIRE_APPROVAL">REQUIRE_APPROVAL</option>
+          <option value="ALLOW">ALLOW</option>
+        </select>
+        <input id="polName" placeholder="Rule label (optional)" />
+        <button id="addPolicyBtn">+ Add Rule</button>
+      </div>
+      <table>
+        <thead><tr><th>Server</th><th>Pattern</th><th>Action</th><th>Rule</th><th>Delete</th></tr></thead>
+        <tbody id="policiesBody"><tr><td colspan="5" class="sub">Connect to load policies</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
       <h2 style="margin-top:0;font-size:16px">Circuit Breakers</h2>
       <pre id="breakersPre">{}</pre>
     </section>
@@ -105,9 +123,10 @@ const DASHBOARD_HTML = `<!doctype html>
 
     async function refresh() {
       if (!accessToken) return;
-      const [metrics, approvalsRes] = await Promise.all([
+      const [metrics, approvalsRes, policiesRes] = await Promise.all([
         api("/api/metrics"),
         api("/api/approvals?status=PENDING"),
+        api("/api/policies"),
       ]);
 
       document.getElementById("kpiPending").textContent = metrics.approvalsByStatus.PENDING || 0;
@@ -140,7 +159,38 @@ const DASHBOARD_HTML = `<!doctype html>
             "</td></tr>"
           ).join("")
         : "<tr><td colspan='6' class='sub'>No jobs yet</td></tr>";
+
+      const policiesBody = document.getElementById("policiesBody");
+      const rules = policiesRes.rules || [];
+      policiesBody.innerHTML = rules.length
+        ? rules.map((r) =>
+            "<tr><td>" + r.serverName + "</td><td>" + r.toolPattern +
+            "</td><td><span class='pill " + (r.action === "ALLOW" ? "APPROVED" : "PENDING") + "'>" + r.action +
+            "</span></td><td>" + r.policyRule + "</td><td>" +
+            "<button class='err' onclick=\\"deletePolicy('" + r.id + "')\\">Delete</button>" +
+            "</td></tr>"
+          ).join("")
+        : "<tr><td colspan='5' class='sub'>No custom tenant rules (using built-in defaults)</td></tr>";
     }
+
+    window.deletePolicy = async (id) => {
+      await api("/api/policies/" + id, { method: "DELETE" });
+      await refresh();
+    };
+
+    document.getElementById("addPolicyBtn").onclick = async () => {
+      const serverName = document.getElementById("polServer").value.trim() || "*";
+      const toolPattern = document.getElementById("polPattern").value.trim();
+      const action = document.getElementById("polAction").value;
+      const policyRule = document.getElementById("polName").value.trim();
+      if (!toolPattern) return;
+      await api("/api/policies", {
+        method: "POST",
+        body: JSON.stringify({ serverName, toolPattern, action, ...(policyRule ? { policyRule } : {}) }),
+      });
+      document.getElementById("polPattern").value = "";
+      await refresh();
+    };
 
     window.decide = async (id, decision) => {
       await api("/api/approvals/" + id + "/decision", {
