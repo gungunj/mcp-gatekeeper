@@ -1,7 +1,7 @@
 {
   "name": "mcp-gatekeeper",
   "version": "0.3.0",
-  "description": "MCP Flight Recorder, Context Token Compressor & Runtime Security Firewall",
+  "description": "MCP tool call proxy and security gateway — record, replay, approve high-risk calls, and automatically compress oversized outputs.",
   "type": "module",
   "bin": {
     "mcp-gatekeeper": "./dist/cli.js"
