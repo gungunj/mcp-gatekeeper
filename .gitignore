@@ -8,3 +8,6 @@ coverage/
 .pnpm-store/
 .artifacts/
 .gatekeeper/
+web/.next/
+web/node_modules/
+*.tsbuildinfo

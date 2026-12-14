@@ -39,7 +39,11 @@
     "demo": "bash scripts/demo.sh",
     "eval": "tsx src/eval/runner.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "web:dev": "pnpm --dir web dev",
+    "web:build": "pnpm --dir web build",
+    "web:start": "pnpm --dir web start",
+    "web:typecheck": "pnpm --dir web typecheck"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

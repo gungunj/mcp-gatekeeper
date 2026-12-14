@@ -66,6 +66,22 @@ services:
     volumes:
       - artifact_data:/app/.artifacts
 
+  dashboard:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: mcp-gatekeeper-web
+    profiles: ["full"]
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    environment:
+      PORT: 3001
+      HOSTNAME: 0.0.0.0
+      GATEWAY_API_URL: http://gateway:3000
+    ports:
+      - "${WEB_PORT:-3001}:3001"
+
 volumes:
   mysql_data:
   redis_data:
