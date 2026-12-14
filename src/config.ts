@@ -63,6 +63,10 @@ export interface AppConfig {
     dir: string;
     maxInlineChars: number;
   };
+  approval: {
+    defaultTtlMs: number;
+    expiryScanIntervalMs: number;
+  };
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -146,6 +150,10 @@ export function loadConfig(): AppConfig {
     artifact: {
       dir: process.env.ARTIFACT_DIR?.trim() || ".artifacts",
       maxInlineChars: parseIntEnv("ARTIFACT_MAX_INLINE_CHARS", 4_000),
+    },
+    approval: {
+      defaultTtlMs: parseIntEnv("APPROVAL_TTL_MS", 1_800_000),
+      expiryScanIntervalMs: parseIntEnv("APPROVAL_EXPIRY_SCAN_INTERVAL_MS", 10_000),
     },
   };
 }

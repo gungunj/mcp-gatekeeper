@@ -63,6 +63,7 @@ export interface CreateJobInput {
   maxAttempts?: number;
   requireApproval?: boolean;
   policyRule?: string | null;
+  approvalTtlMs?: number;
 }
 
 export interface JobWithApproval {
@@ -176,6 +177,7 @@ export interface JobRepository {
   listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]>;
   getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null>;
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
+  expirePendingApprovals(limit?: number): Promise<number>;
   getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary>;
 }
 
@@ -220,6 +222,7 @@ interface ApprovalRow extends mysql.RowDataPacket {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_APPROVAL_TTL_MS = 1_800_000;
 
 function toIsoString(value: Date | string | null): string | null {
   if (value === null) return null;
@@ -338,10 +341,12 @@ export class MysqlJobRepository implements JobRepository {
 
       if (requireApproval) {
         const approvalId = randomUUID();
+        const approvalTtlMicros =
+          Math.max(1, Math.round(input.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS)) * 1000;
         await conn.execute(
-          `INSERT INTO approvals (id, job_id, tenant_id, policy_rule, status)
-           VALUES (?, ?, ?, ?, 'PENDING')`,
-          [approvalId, jobId, input.tenantId, policyRule],
+          `INSERT INTO approvals (id, job_id, tenant_id, policy_rule, status, expires_at)
+           VALUES (?, ?, ?, ?, 'PENDING', DATE_ADD(NOW(3), INTERVAL ? MICROSECOND))`,
+          [approvalId, jobId, input.tenantId, policyRule, approvalTtlMicros],
         );
 
         const outboxId = randomUUID();
@@ -660,15 +665,26 @@ export class MysqlJobRepository implements JobRepository {
       await conn.beginTransaction();
 
       const [approvalRows] = await conn.query<ApprovalRow[]>(
-        `SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE`,
+        `SELECT *, (expires_at IS NOT NULL AND expires_at <= NOW(3)) AS is_expired
+         FROM approvals
+         WHERE id = ? AND tenant_id = ?
+         LIMIT 1
+         FOR UPDATE`,
         [params.approvalId, params.tenantId],
       );
-      const approvalRow = approvalRows[0];
+      const approvalRow = approvalRows[0] as (ApprovalRow & { is_expired?: number }) | undefined;
       if (!approvalRow) {
         throw new ApprovalNotFoundError(params.approvalId);
       }
       if (approvalRow.status !== "PENDING") {
         throw new ApprovalAlreadyDecidedError(params.approvalId, approvalRow.status);
+      }
+
+      // Lazy inline expiry guard: even before the background sweeper runs, never approve an expired request.
+      if (Number(approvalRow.is_expired) === 1) {
+        await this.markApprovalExpiredInTx(conn, approvalRow);
+        await conn.commit();
+        throw new ApprovalAlreadyDecidedError(params.approvalId, "EXPIRED");
       }
 
       const [approvalUpdate] = await conn.execute<mysql.ResultSetHeader>(
@@ -739,6 +755,73 @@ export class MysqlJobRepository implements JobRepository {
     } finally {
       conn.release();
     }
+  }
+
+  async expirePendingApprovals(limit = 20): Promise<number> {
+    const safeLimit = Math.min(100, Math.max(1, Math.round(limit)));
+    const conn = await this.pool.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      const [expiredRows] = await conn.query<ApprovalRow[]>(
+        `SELECT * FROM approvals
+         WHERE status = 'PENDING' AND expires_at IS NOT NULL AND expires_at <= NOW(3)
+         ORDER BY expires_at ASC, id ASC
+         LIMIT ?
+         FOR UPDATE SKIP LOCKED`,
+        [safeLimit],
+      );
+
+      for (const row of expiredRows) {
+        await this.markApprovalExpiredInTx(conn, row);
+      }
+
+      await conn.commit();
+      return expiredRows.length;
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  private async markApprovalExpiredInTx(
+    conn: mysql.PoolConnection,
+    approvalRow: ApprovalRow,
+  ): Promise<void> {
+    const expiryReason = "Approval expired before decision";
+    await conn.execute(
+      `UPDATE approvals
+       SET status = 'EXPIRED', decided_by = 'system:expiry', decision_reason = ?, decided_at = NOW(3)
+       WHERE id = ? AND tenant_id = ? AND status = 'PENDING'`,
+      [expiryReason, approvalRow.id, approvalRow.tenant_id],
+    );
+
+    await conn.execute(
+      `UPDATE mcp_jobs
+       SET status = 'CANCELLED', error_message = ?
+       WHERE id = ? AND tenant_id = ? AND status = 'PENDING_APPROVAL'`,
+      [expiryReason, approvalRow.job_id, approvalRow.tenant_id],
+    );
+
+    await conn.execute(
+      `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload_json, status)
+       VALUES (?, ?, 'approval.expired', ?, ?, 'PENDING')`,
+      [
+        randomUUID(),
+        approvalRow.tenant_id,
+        approvalRow.id,
+        JSON.stringify({
+          event: "approval.expired",
+          approvalId: approvalRow.id,
+          jobId: approvalRow.job_id,
+          tenantId: approvalRow.tenant_id,
+          reason: expiryReason,
+        }),
+      ],
+    );
   }
 
   async getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary> {

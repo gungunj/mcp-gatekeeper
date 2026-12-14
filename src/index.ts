@@ -21,6 +21,7 @@ import { OutboxWebhookDispatcher } from "./outbox/dispatcher.js";
 import { ToolPolicyEngine } from "./policy/tool-policy.js";
 import { RedisTokenBucketLimiter, type RateLimiter } from "./ratelimit/token-bucket.js";
 import { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
+import { ApprovalExpirySweeper } from "./worker/approval-expiry.js";
 import { createMcpJobHandler } from "./worker/mcp-handler.js";
 import {
   RedisJobWakeupNotifier,
@@ -115,6 +116,10 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     }),
     wakeupSubscriber,
   });
+  const approvalExpirySweeper = new ApprovalExpirySweeper({
+    repository: jobRepository,
+    scanIntervalMs: config.approval.expiryScanIntervalMs,
+  });
 
   const app = buildApp({
     pingMysql: checkPrimaryDb,
@@ -135,6 +140,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     shuttingDown = true;
     app.log.info({ signal }, "Shutting down MCP-Gatekeeper gracefully");
     try {
+      await approvalExpirySweeper.stop();
       await worker.stop();
       await upstreamRegistry.closeAll();
       await app.close();
@@ -150,6 +156,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
+  approvalExpirySweeper.start();
   await worker.start();
   await app.listen({ port: config.port, host: config.host });
 

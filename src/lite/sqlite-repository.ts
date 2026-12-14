@@ -28,6 +28,7 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_APPROVAL_TTL_MS = 1_800_000;
 
 interface SqliteJobRow {
   id: string;
@@ -271,12 +272,13 @@ export class SqliteJobRepository implements JobRepository {
 
       if (requireApproval) {
         const approvalId = randomUUID();
+        const expiresAt = nowIso(Math.max(1, Math.round(input.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS)));
         this.db
           .prepare(
-            `INSERT INTO approvals (id, job_id, tenant_id, policy_rule, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'PENDING', ?, ?)`,
+            `INSERT INTO approvals (id, job_id, tenant_id, policy_rule, status, expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
           )
-          .run(approvalId, jobId, input.tenantId, policyRule!, ts, ts);
+          .run(approvalId, jobId, input.tenantId, policyRule!, expiresAt, ts, ts);
 
         this.db
           .prepare(
@@ -516,6 +518,7 @@ export class SqliteJobRepository implements JobRepository {
     const ts = nowIso();
 
     this.db.exec("BEGIN IMMEDIATE");
+    let txActive = true;
     try {
       const approvalRow = this.db
         .prepare(`SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1`)
@@ -526,6 +529,12 @@ export class SqliteJobRepository implements JobRepository {
       }
       if (approvalRow.status !== "PENDING") {
         throw new ApprovalAlreadyDecidedError(params.approvalId, approvalRow.status);
+      }
+      if (approvalRow.expires_at !== null && approvalRow.expires_at <= ts) {
+        this.markApprovalExpiredSync(approvalRow, ts);
+        this.db.exec("COMMIT");
+        txActive = false;
+        throw new ApprovalAlreadyDecidedError(params.approvalId, "EXPIRED");
       }
 
       const updateInfo = this.db
@@ -604,14 +613,87 @@ export class SqliteJobRepository implements JobRepository {
         .get(approvalRow.job_id) as unknown as SqliteJobRow;
 
       this.db.exec("COMMIT");
+      txActive = false;
       return {
         approval: mapApprovalRow(updatedApproval),
         job: mapJobRow(updatedJob),
       };
     } catch (err) {
+      if (txActive) {
+        this.db.exec("ROLLBACK");
+      }
+      throw err;
+    }
+  }
+
+  async expirePendingApprovals(limit = 20): Promise<number> {
+    const safeLimit = Math.min(100, Math.max(1, Math.round(limit)));
+    const ts = nowIso();
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const expiredRows = this.db
+        .prepare(
+          `SELECT * FROM approvals
+           WHERE status = 'PENDING' AND expires_at IS NOT NULL AND expires_at <= ?
+           ORDER BY expires_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(ts, safeLimit) as unknown as SqliteApprovalRow[];
+
+      for (const row of expiredRows) {
+        this.markApprovalExpiredSync(row, ts);
+      }
+
+      this.db.exec("COMMIT");
+      return expiredRows.length;
+    } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  private markApprovalExpiredSync(approvalRow: SqliteApprovalRow, ts: string): void {
+    const expiryReason = "Approval expired before decision";
+    this.db
+      .prepare(
+        `UPDATE approvals
+         SET status = 'EXPIRED', decided_by = 'system:expiry', decision_reason = ?,
+             decided_at = ?, updated_at = ?
+         WHERE id = ? AND tenant_id = ? AND status = 'PENDING'`,
+      )
+      .run(expiryReason, ts, ts, approvalRow.id, approvalRow.tenant_id);
+
+    this.db
+      .prepare(
+        `UPDATE mcp_jobs
+         SET status = 'CANCELLED', error_message = ?, updated_at = ?
+         WHERE id = ? AND tenant_id = ? AND status = 'PENDING_APPROVAL'`,
+      )
+      .run(expiryReason, ts, approvalRow.job_id, approvalRow.tenant_id);
+
+    this.db
+      .prepare(
+        `INSERT INTO outbox_events (
+           id, tenant_id, event_type, aggregate_id, payload_json,
+           status, next_attempt_at, created_at, updated_at
+         ) VALUES (?, ?, 'approval.expired', ?, ?, 'PENDING', ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        approvalRow.tenant_id,
+        approvalRow.id,
+        JSON.stringify({
+          event: "approval.expired",
+          approvalId: approvalRow.id,
+          jobId: approvalRow.job_id,
+          tenantId: approvalRow.tenant_id,
+          reason: expiryReason,
+        }),
+        ts,
+        ts,
+        ts,
+      );
   }
 
   async getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary> {
