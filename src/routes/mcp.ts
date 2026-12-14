@@ -15,6 +15,7 @@ import {
   createTenantRateLimitPreHandler,
   type RateLimiter,
 } from "../ratelimit/token-bucket.js";
+import { inspectToolArguments } from "../security/arg-inspector.js";
 import type { JobWakeupNotifier } from "../worker/wakeup.js";
 
 const DEFAULT_WAIT_MS = 5_000;
@@ -399,12 +400,46 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         10_000,
       );
 
+      // Deep argument inspection: blocks SSRF/RCE immediately or escalates destructive SQL to approval
+      const argInspection = inspectToolArguments(toolArgs);
+      if (argInspection.action === "DENY") {
+        await deps.jobRepository.recordAuditLog({
+          tenantId,
+          actor: request.auth!.subject,
+          actorRole: request.auth!.role,
+          action: "security.blocked",
+          resourceType: "mcp_tool",
+          resourceId: `${parsedTarget.serverName}__${parsedTarget.toolName}`,
+          outcome: "DENY",
+          traceId: request.traceId,
+          details: {
+            ruleId: argInspection.ruleId,
+            reason: argInspection.reason,
+            matchedPath: argInspection.matchedPath,
+          },
+        });
+        return reply.code(403).send(
+          jsonRpcError(rpcId, -32003, argInspection.reason || "Blocked by argument security policy", {
+            ruleId: argInspection.ruleId,
+            matchedPath: argInspection.matchedPath,
+          }),
+        );
+      }
+
       const tenantRules = await deps.jobRepository.listPolicyRules(tenantId);
       const policy = policyEngine.evaluate(
         parsedTarget.serverName,
         parsedTarget.toolName,
         tenantRules,
       );
+      const requireApproval =
+        policy.requireApproval || argInspection.action === "REQUIRE_APPROVAL";
+      const effectivePolicyRule =
+        policy.requireApproval
+          ? policy.policyRule
+          : argInspection.action === "REQUIRE_APPROVAL"
+            ? argInspection.ruleId
+            : policy.policyRule;
 
       let job: JobRecord;
       let approvalId: string | null = null;
@@ -416,8 +451,8 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
           toolName: parsedTarget.toolName,
           arguments: toolArgs,
           traceId: readHeader(request, "x-trace-id") ?? request.traceId,
-          requireApproval: policy.requireApproval,
-          policyRule: policy.policyRule,
+          requireApproval,
+          policyRule: effectivePolicyRule,
         });
         job = created.job;
         approvalId = created.approval?.id ?? null;

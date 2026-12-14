@@ -7,6 +7,7 @@ import { UpstreamNotFoundError, type UpstreamMcpRegistry } from "../mcp/upstream
 import type { GenAiTracer } from "../observability/otel.js";
 import type { PrometheusMetricsCollector } from "../observability/prometheus.js";
 import { CircuitOpenError, type CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
+import { scrubCallToolResultDlp } from "../security/dlp.js";
 import type { JobHandler } from "./worker.js";
 
 export interface ArtifactOffloadOptions {
@@ -164,7 +165,11 @@ export function createMcpJobHandler(
         throw new NonRetryableJobError(extractMcpErrorText(result.content));
       }
 
-      const rawResultJson = JSON.stringify(result);
+      // Runtime Output DLP: scrub secrets/credentials before persisting or returning to LLM
+      const dlpScrubbed = scrubCallToolResultDlp(result);
+      const safeResult = dlpScrubbed.result;
+
+      const rawResultJson = JSON.stringify(safeResult);
       let finalResultJson = rawResultJson;
       let artifactUri: string | null = null;
       let savedChars = 0;
@@ -176,7 +181,7 @@ export function createMcpJobHandler(
           content: rawResultJson,
         });
         const truncatedResult = buildTruncatedCallToolResult(
-          result,
+          safeResult,
           artifactOptions.maxInlineChars,
           saved.artifactUri,
           saved.bytes,
