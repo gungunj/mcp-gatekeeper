@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文**
 
-**Headless API-First MCP 运行时安全执行网关 — 高危工具人工审批 · 可强杀断点恢复 · 60/40 输出落盘省 78% Token · 流量回放 Eval**
+**MCP 飞行记录仪 & 运行时安全执行网关 — 5 秒零配置套壳录制/改参重放/脱敏导出每次 MCP 工具调用，并可无缝扩展为生产级高危审批、崩溃防重放、省 78% Token 的安全网关**
 
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -28,7 +28,21 @@
 
 ---
 
-## 10 秒零依赖体验（无需 Docker / MySQL / Redis）
+## 5 秒接入「MCP 飞行记录仪」（`mcp-gatekeeper wrap`）
+
+零侵入包裹任意 Claude Code / Cursor 的 stdio MCP Server，默认 100% 原样透传并自动记录耗时、Token 估算、DLP 脱敏入参/出参与死循环告警：
+
+```bash
+# 直接在 mcp.json 里包一层（默认无侵入，可选 --truncate 4000 / --guard / --loop-limit 5）：
+mcp-gatekeeper wrap --name fs -- npx -y @modelcontextprotocol/server-filesystem /your/repo
+
+mcp-gatekeeper logs                     # 查看调用时间线与 Token 账单
+mcp-gatekeeper replay <id> --args '{}'  # 改参一键真实重放排障
+mcp-gatekeeper export <id> --format md  # 导出 DLP 脱敏后的排障报告
+mcp-gatekeeper ui                       # 一键拉起本地可视化回放与审批控制台
+```
+
+## 10 秒零依赖体验完整网关（无需 Docker / MySQL / Redis）
 
 使用 Node 22 内置 `node:sqlite` + 内存唤醒，一条命令直接跑起完整网关与控制台：
 
@@ -70,7 +84,7 @@ pnpm run demo
 
 | 指标 | 实测结果 |
 | :--- | :--- |
-| 自动化测试套件 | **58/58 全部通过**（含零依赖 SQLite 与真实 MySQL/Redis） |
+| 自动化测试套件 | **61/61 全部通过**（含零依赖 SQLite、Flight Recorder 与真实 MySQL/Redis） |
 | `pass@1` / `pass^3`（20 用例 × 3 轮） | **100.0% / 100.0%** |
 | 本地只读 MCP 延迟 | `p50 = 0.27ms`，`p95 = 11.18ms` |
 | 60/40 超长落盘上下文压缩 | `103,767 -> 22,905 chars`（节省 **77.93% / ~20,216 tokens**） |

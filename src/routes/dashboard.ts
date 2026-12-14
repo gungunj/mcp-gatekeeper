@@ -38,7 +38,7 @@ const DASHBOARD_HTML = `<!doctype html>
     .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:#334155; }
     .pill.SUCCEEDED, .pill.APPROVED, .pill.CLOSED, .pill.ALLOW, .pill.ALLOWED, .pill.OK { background:#14532d; color:#86efac; }
     .pill.PENDING_APPROVAL, .pill.PENDING, .pill.HALF_OPEN, .pill.QUEUED, .pill.RUNNING { background:#78350f; color:#fde68a; }
-    .pill.FAILED, .pill.REJECTED, .pill.EXPIRED, .pill.OPEN, .pill.DENY, .pill.DENIED, .pill.ERROR { background:#7f1d1d; color:#fca5a5; }
+    .pill.FAILED, .pill.REJECTED, .pill.EXPIRED, .pill.OPEN, .pill.DENY, .pill.DENIED, .pill.ERROR, .pill.BLOCKED, .pill.LOOP_DETECTED { background:#7f1d1d; color:#fca5a5; }
     .live-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#475569; margin-right:6px; }
     .live-dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
     pre { background:#020617; padding:12px; border-radius:8px; overflow:auto; max-height:360px; font-size:12px; margin:8px 0 0; border:1px solid #1e293b; }
@@ -86,6 +86,7 @@ const DASHBOARD_HTML = `<!doctype html>
 
     <nav class="tabs" id="tabNav">
       <button class="tab-btn active" data-tab="overview">Approvals &amp; Breakers</button>
+      <button class="tab-btn" data-tab="recorder">Flight Recorder</button>
       <button class="tab-btn" data-tab="playground">MCP Playground</button>
       <button class="tab-btn" data-tab="jobs">Jobs &amp; FTS5 Search</button>
       <button class="tab-btn" data-tab="policies">Dynamic Policies</button>
@@ -118,6 +119,44 @@ const DASHBOARD_HTML = `<!doctype html>
           <tbody id="upstreamsBody"><tr><td colspan="5" class="sub">Connect to load upstreams</td></tr></tbody>
         </table>
         <pre id="breakersPre">{}</pre>
+      </section>
+    </div>
+
+    <!-- Tab 1.5: MCP Flight Recorder -->
+    <div id="tab-recorder" class="tab-pane">
+      <section class="card">
+        <h2>MCP Flight Recorder (Live Timeline from <code>mcp-gatekeeper wrap</code>)</h2>
+        <div id="recStatsBar" class="sub" style="margin-bottom:12px">Connect to load recordings</div>
+        <div class="row">
+          <input id="recSearch" style="min-width:240px" placeholder="Search tool, server, args, error..." />
+          <select id="recStatus">
+            <option value="">All statuses</option>
+            <option value="OK">OK</option>
+            <option value="ERROR">ERROR</option>
+            <option value="BLOCKED">BLOCKED</option>
+            <option value="LOOP_DETECTED">LOOP_DETECTED</option>
+          </select>
+          <button id="recFilterBtn">Filter</button>
+        </div>
+        <table>
+          <thead><tr><th>ID</th><th>Server / Tool</th><th>Status</th><th>Latency</th><th>Tokens</th><th>Flags</th><th>Actions</th></tr></thead>
+          <tbody id="recordingsBody"><tr><td colspan="7" class="sub">Connect to load Flight Recorder timeline</td></tr></tbody>
+        </table>
+      </section>
+
+      <section id="recInspector" class="card hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h2 id="recInspectorTitle" style="margin:0">Recording Inspector</h2>
+          <div style="display:flex;gap:8px">
+            <button id="recReplayBtn" class="ok">Replay with Edited Args</button>
+            <button id="recCopyMdBtn" class="sec">Copy Sanitized Markdown</button>
+            <button id="recCloseBtn" class="sec">Close</button>
+          </div>
+        </div>
+        <div class="sub" style="margin-bottom:6px">Arguments (edit JSON to debug &amp; replay):</div>
+        <textarea id="recArgsEditor" rows="4">{}</textarea>
+        <div class="sub" style="margin-top:10px">Response / Replay Output (DLP-Sanitized):</div>
+        <pre id="recRespOutput">{}</pre>
       </section>
     </div>
 
@@ -215,19 +254,26 @@ const DASHBOARD_HTML = `<!doctype html>
   <script>
     let accessToken = "";
     let sseAbort = null;
+    let recordingsCache = [];
+    let activeRecordingId = null;
 
     function esc(v) {
       return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
 
+    function activateTab(tabName) {
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tabName);
+      });
+      document.querySelectorAll(".tab-pane").forEach((p) => {
+        p.classList.toggle("active", p.id === "tab-" + tabName);
+      });
+    }
+
     document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.onclick = () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
-        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-      };
+      btn.onclick = () => activateTab(btn.dataset.tab);
     });
+    if (window.location.hash === "#recorder") activateTab("recorder");
 
     async function api(path, opts = {}) {
       const headers = Object.assign({ "content-type": "application/json" }, opts.headers || {});
@@ -323,6 +369,10 @@ const DASHBOARD_HTML = `<!doctype html>
       } catch {}
 
       try {
+        await loadRecordings();
+      } catch {}
+
+      try {
         const auditRes = await api("/api/audit-logs?limit=40");
         const logs = auditRes.logs || [];
         document.getElementById("auditBody").innerHTML = logs.length
@@ -377,10 +427,97 @@ const DASHBOARD_HTML = `<!doctype html>
       }
     }
 
+    async function loadRecordings() {
+      if (!accessToken) return;
+      const q = document.getElementById("recSearch").value.trim();
+      const st = document.getElementById("recStatus").value;
+      const params = new URLSearchParams({ limit: "50" });
+      if (q) params.set("search", q);
+      if (st) params.set("status", st);
+      const res = await api("/api/recordings?" + params.toString());
+      recordingsCache = res.recordings || [];
+      const s = res.stats || {};
+      document.getElementById("recStatsBar").textContent =
+        "Calls: " + (s.totalCalls || 0) +
+        " · Errors: " + (s.errorCount || 0) +
+        " · Blocked: " + (s.blockedCount || 0) +
+        " · Avg: " + (s.avgDurationMs || 0) + "ms" +
+        " · Est Tokens: ~" + (s.totalEstTokens || 0) +
+        " (Saved ~" + (s.estSavedTokens || 0) + ")" +
+        " · DLP Redactions: " + (s.totalDlpRedactions || 0);
+
+      document.getElementById("recordingsBody").innerHTML = recordingsCache.length
+        ? recordingsCache.map((r) => {
+            const flags = [
+              r.loopWarning ? "LOOP" : "",
+              r.savedChars > 0 ? ("-" + r.savedChars + "c") : "",
+              r.dlpRedactions > 0 ? ("DLP:" + r.dlpRedactions) : "",
+              r.replayOfId ? "REPLAY" : "",
+            ].filter(Boolean).join(" ");
+            return "<tr><td class='mono'>" + esc(r.id.slice(0, 8)) + "</td><td class='mono'>" +
+              esc(r.serverName + "__" + r.toolName) +
+              "</td><td><span class='pill " + esc(r.status) + "'>" + esc(r.status) + "</span></td><td>" +
+              esc(r.durationMs) + " ms</td><td>~" + esc(r.estTokens) + "</td><td class='mono'>" +
+              esc(flags || "-") + "</td><td>" +
+              "<button class='sec' onclick=\\"inspectRecording('" + esc(r.id) + "')\\">Inspect / Replay</button>" +
+              "</td></tr>";
+          }).join("")
+        : "<tr><td colspan='7' class='sub'>No recordings yet. Wrap an MCP server with: mcp-gatekeeper wrap -- &lt;cmd&gt;</td></tr>";
+    }
+
+    window.inspectRecording = (id) => {
+      const rec = recordingsCache.find((r) => r.id === id);
+      if (!rec) return;
+      activeRecordingId = rec.id;
+      document.getElementById("recInspectorTitle").textContent =
+        rec.serverName + "__" + rec.toolName + " (" + rec.id.slice(0, 8) + ")";
+      document.getElementById("recArgsEditor").value = JSON.stringify(rec.arguments || {}, null, 2);
+      document.getElementById("recRespOutput").textContent =
+        JSON.stringify(rec.response ?? { error: rec.errorMessage }, null, 2);
+      document.getElementById("recInspector").classList.remove("hidden");
+    };
+
+    document.getElementById("recFilterBtn").onclick = () => void loadRecordings();
+    document.getElementById("recCloseBtn").onclick = () => {
+      document.getElementById("recInspector").classList.add("hidden");
+    };
+    document.getElementById("recReplayBtn").onclick = async () => {
+      if (!activeRecordingId) return;
+      let args = {};
+      try {
+        args = JSON.parse(document.getElementById("recArgsEditor").value || "{}");
+      } catch (e) {
+        alert("Invalid JSON arguments: " + e.message);
+        return;
+      }
+      try {
+        const res = await api("/api/recordings/" + encodeURIComponent(activeRecordingId) + "/replay", {
+          method: "POST",
+          body: JSON.stringify({ arguments: args }),
+        });
+        document.getElementById("recRespOutput").textContent =
+          "// Replayed -> " + res.replayed.id.slice(0, 8) + " (" + res.replayed.status + ", " +
+          res.replayed.durationMs + "ms, changed=" + res.changed + ")\\n" +
+          JSON.stringify(res.replayed.response ?? { error: res.replayed.errorMessage }, null, 2);
+        await loadRecordings();
+      } catch (err) {
+        alert("Replay failed: " + err.message);
+      }
+    };
+    document.getElementById("recCopyMdBtn").onclick = async () => {
+      if (!activeRecordingId) return;
+      const res = await fetch("/api/recordings/" + encodeURIComponent(activeRecordingId) + "/export?format=md", {
+        headers: { authorization: "Bearer " + accessToken },
+      });
+      const md = await res.text();
+      if (navigator.clipboard) await navigator.clipboard.writeText(md);
+      document.getElementById("recRespOutput").textContent = md;
+    };
+
     window.applyPreset = (kind) => {
       const presets = {
         readonly: { tool: "readonly-local__system_info", args: {} },
-        oversized: { tool: "readonly-local__large_payload", args: { lines: 250 } },
+        oversized: { tool: "readonly-local__read_workspace_file", args: { relativePath: "README.md" } },
         highrisk: { tool: "prod-db__drop_table", args: { table: "users_backup" } },
         sqli: { tool: "prod-db__run_sql", args: { query: "DROP TABLE audit_logs;" } },
         ssrf: { tool: "web__fetch_url", args: { url: "http://169.254.169.254/latest/meta-data/" } },

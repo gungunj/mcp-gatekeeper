@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { buildApp } from "../src/app.js";
+import { JwtAuthService } from "../src/auth/jwt.js";
+import { loadConfig } from "../src/config.js";
+import { InMemoryTokenRevocationStore } from "../src/lite/memory-adapters.js";
 import { createBuiltinReadonlyServerConfig } from "../src/mcp/upstream.js";
 import { exportRecording } from "../src/recorder/export.js";
 import { replayRecording } from "../src/recorder/replay.js";
@@ -251,4 +255,86 @@ test("replayRecording re-executes live stdio tool with optional arg overrides an
   const jsonExport = exportRecording(leaky, "json");
   assert.match(jsonExport, /mcp-gatekeeper\.flight-recording\.v1/);
   assert.doesNotMatch(jsonExport, /AKIAIOSFODNN7EXAMPLE/);
+});
+
+test("Flight Recorder REST API lists recordings, enforces RBAC on replay, and exports sanitized Markdown", async (t) => {
+  const dbPath = path.join(os.tmpdir(), `mcp-rec-api-${randomUUID().slice(0, 8)}.db`);
+  const store = new FlightRecorderStore(dbPath);
+  const authService = new JwtAuthService(loadConfig().auth, new InMemoryTokenRevocationStore());
+  const app = buildApp({
+    pingMysql: async () => ({ ok: true, latencyMs: 0 }),
+    pingRedis: async () => ({ ok: true, latencyMs: 0 }),
+    authService,
+    flightRecorderStore: store,
+  });
+
+  t.after(async () => {
+    await app.close();
+    store.close();
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+  });
+
+  const builtin = createBuiltinReadonlyServerConfig("readonly-local");
+  const rec = store.record({
+    sessionId: "api-sess",
+    serverName: "readonly-local",
+    command: builtin.command,
+    args: builtin.args ?? [],
+    cwd: process.cwd(),
+    toolName: "echo_delayed",
+    arguments: { message: "orig", delayMs: 5 },
+    response: { content: [{ type: "text", text: "orig" }] },
+    status: "OK",
+    durationMs: 12,
+    requestChars: 30,
+    responseChars: 30,
+  });
+
+  const agentToken = (
+    await authService.issueTokenPair({ tenantId: "local", subject: "bot", role: "agent" })
+  ).accessToken;
+  const adminToken = (
+    await authService.issueTokenPair({ tenantId: "local", subject: "dev", role: "admin" })
+  ).accessToken;
+
+  // 1. List recordings
+  const listed = await app.inject({
+    method: "GET",
+    url: "/api/recordings",
+    headers: { authorization: `Bearer ${agentToken}` },
+  });
+  assert.equal(listed.statusCode, 200);
+  assert.equal(listed.json().count, 1);
+
+  // 2. Agent cannot trigger live replay (403)
+  const denied = await app.inject({
+    method: "POST",
+    url: `/api/recordings/${rec.id}/replay`,
+    headers: { authorization: `Bearer ${agentToken}` },
+    payload: { arguments: { message: "hack", delayMs: 5 } },
+  });
+  assert.equal(denied.statusCode, 403);
+
+  // 3. Admin triggers live replay with edited args
+  const replayed = await app.inject({
+    method: "POST",
+    url: `/api/recordings/${rec.id}/replay`,
+    headers: { authorization: `Bearer ${adminToken}` },
+    payload: { arguments: { message: "from-ui-replay", delayMs: 5 } },
+  });
+  assert.equal(replayed.statusCode, 200);
+  assert.equal(replayed.json().replayed.status, "OK");
+  assert.match(JSON.stringify(replayed.json().replayed.response), /from-ui-replay/);
+
+  // 4. Export Markdown
+  const exported = await app.inject({
+    method: "GET",
+    url: `/api/recordings/${rec.id}/export?format=md`,
+    headers: { authorization: `Bearer ${agentToken}` },
+  });
+  assert.equal(exported.statusCode, 200);
+  assert.match(String(exported.headers["content-type"]), /text\/markdown/);
+  assert.match(exported.body, /# MCP Flight Recording/);
 });

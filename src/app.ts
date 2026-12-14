@@ -12,6 +12,7 @@ import {
 import { registerTraceHooks } from "./observability/trace.js";
 import type { ToolPolicyEngine } from "./policy/tool-policy.js";
 import type { RateLimiter } from "./ratelimit/token-bucket.js";
+import type { FlightRecorderStore } from "./recorder/store.js";
 import type { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerArtifactRoutes } from "./routes/artifacts.js";
@@ -22,6 +23,7 @@ import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
 import { registerMetricsRoutes, registerPrometheusEndpoint } from "./routes/metrics.js";
 import { registerPolicyRoutes } from "./routes/policies.js";
+import { registerRecordingRoutes } from "./routes/recordings.js";
 import { registerUpstreamRoutes } from "./routes/upstreams.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
@@ -41,6 +43,7 @@ export interface AppDependencies extends HealthDependencies {
   circuitBreakers?: CircuitBreakerRegistry;
   prometheusMetrics?: PrometheusMetricsCollector;
   genAiTracer?: GenAiTracer;
+  flightRecorderStore?: FlightRecorderStore;
 }
 
 /**
@@ -123,6 +126,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw new Error("authService is required when artifactStore routes are enabled");
     }
     registerArtifactRoutes(app, deps.artifactStore, deps.authService);
+  }
+
+  if (deps.flightRecorderStore && deps.authService) {
+    registerRecordingRoutes(app, deps.flightRecorderStore, deps.authService);
   }
 
   registerDashboardRoute(app);

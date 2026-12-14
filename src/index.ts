@@ -22,6 +22,7 @@ import { PrometheusMetricsCollector } from "./observability/prometheus.js";
 import { OutboxWebhookDispatcher } from "./outbox/dispatcher.js";
 import { ToolPolicyEngine } from "./policy/tool-policy.js";
 import { RedisTokenBucketLimiter, type RateLimiter } from "./ratelimit/token-bucket.js";
+import { DEFAULT_FLIGHT_DB_PATH, FlightRecorderStore } from "./recorder/store.js";
 import { CircuitBreakerRegistry } from "./resilience/circuit-breaker.js";
 import { ApprovalExpirySweeper } from "./worker/approval-expiry.js";
 import { createMcpJobHandler } from "./worker/mcp-handler.js";
@@ -44,6 +45,9 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   ]);
   const policyEngine = new ToolPolicyEngine();
   const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
+  const flightRecorderStore = new FlightRecorderStore(
+    process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH,
+  );
   const prometheusMetrics = new PrometheusMetricsCollector();
   const genAiTracer = new GenAiTracer({
     otlpEndpoint: config.observability.otlpEndpoint,
@@ -149,6 +153,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     circuitBreakers,
     prometheusMetrics,
     genAiTracer,
+    flightRecorderStore,
   });
 
   let shuttingDown = false;
@@ -162,6 +167,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
       await upstreamRegistry.closeAll();
       await app.close();
       artifactStore.close();
+      flightRecorderStore.close();
       await cleanupResources();
       process.exit(0);
     } catch (err) {
@@ -181,6 +187,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     console.log(
       `\nMCP-Gatekeeper running in Zero-Config SQLite mode (${config.sqlitePath})\n` +
         `  Dashboard : http://${config.host}:${config.port}/dashboard\n` +
+        `  Recorder  : http://${config.host}:${config.port}/dashboard#recorder\n` +
         `  MCP Proxy : http://${config.host}:${config.port}/mcp\n` +
         `  Health    : http://${config.host}:${config.port}/health\n` +
         `  Dev Key   : ${config.auth.tokenIssueApiKey}\n`,
