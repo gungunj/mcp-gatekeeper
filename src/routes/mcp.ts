@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { ArtifactStore } from "../artifacts/store.js";
 import type { JwtAuthService } from "../auth/jwt.js";
 import { createRequireAuthPreHandler } from "../auth/middleware.js";
 import {
@@ -207,6 +208,7 @@ export interface McpProxyRouteDeps {
   wakeupNotifier?: JobWakeupNotifier;
   policyEngine?: ToolPolicyEngine;
   rateLimiter?: RateLimiter;
+  artifactStore?: ArtifactStore;
   defaultWaitMs?: number;
   defaultProgressIntervalMs?: number;
 }
@@ -276,6 +278,30 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         }
       }
 
+      if (!filterServer && deps.artifactStore?.search) {
+        aggregated.push({
+          name: "gatekeeper__search_artifact",
+          description:
+            "Search lines inside an offloaded 60/40 truncated artifact using SQLite FTS5 without loading the full payload into context.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              artifactId: {
+                type: "string",
+                description: "Artifact ID (or /api/artifacts/<id> URI) returned in _meta.artifactUri",
+              },
+              query: {
+                type: "string",
+                description: "Keywords or substring to search for inside the artifact",
+              },
+              limit: { type: "number", minimum: 1, maximum: 50 },
+              contextLines: { type: "number", minimum: 0, maximum: 5 },
+            },
+            required: ["artifactId", "query"],
+          },
+        });
+      }
+
       return reply.code(200).send(jsonRpcResult(rpcId, { tools: aggregated }));
     }
 
@@ -283,6 +309,59 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
       const tenantId = request.auth!.tenantId;
       const params = isPlainObject(rpc.params) ? rpc.params : {};
       const rawName = typeof params.name === "string" ? params.name : "";
+
+      // Built-in low-latency FTS5 artifact search tool (strictly tenant-isolated via JWT)
+      if (rawName === "gatekeeper__search_artifact" && deps.artifactStore?.search) {
+        const toolArgs = isPlainObject(params.arguments) ? params.arguments : {};
+        const rawArtifactId =
+          typeof toolArgs.artifactId === "string" ? toolArgs.artifactId.trim() : "";
+        const artifactId = rawArtifactId.replace(/^\/api\/artifacts\//, "");
+        const query = typeof toolArgs.query === "string" ? toolArgs.query.trim() : "";
+        const limit =
+          typeof toolArgs.limit === "number" && Number.isFinite(toolArgs.limit)
+            ? toolArgs.limit
+            : 10;
+        const contextLines =
+          typeof toolArgs.contextLines === "number" && Number.isFinite(toolArgs.contextLines)
+            ? toolArgs.contextLines
+            : 1;
+
+        if (!artifactId || !query) {
+          return reply
+            .code(400)
+            .send(jsonRpcError(rpcId, -32602, "artifactId and query are required"));
+        }
+
+        const searchResult = await deps.artifactStore.search({
+          tenantId,
+          artifactId,
+          query,
+          limit,
+          contextLines,
+        });
+
+        if (searchResult === null) {
+          return reply
+            .code(200)
+            .send(
+              jsonRpcResult(rpcId, {
+                isError: true,
+                content: [{ type: "text", text: `Artifact "${artifactId}" not found` }],
+              }),
+            );
+        }
+
+        return reply.code(200).send(
+          jsonRpcResult(rpcId, {
+            content: [{ type: "text", text: JSON.stringify(searchResult) }],
+            _meta: {
+              artifactId: searchResult.artifactId,
+              totalLines: searchResult.totalLines,
+              matchCount: searchResult.matches.length,
+            },
+          }),
+        );
+      }
       const explicitServer =
         typeof params.serverName === "string" ? params.serverName : undefined;
       const parsedTarget = splitNamespacedTool(rawName, explicitServer);

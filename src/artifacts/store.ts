@@ -1,5 +1,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { ArtifactFtsIndex, type ArtifactSearchResult } from "./fts-index.js";
+
+export type { ArtifactSearchMatch, ArtifactSearchResult } from "./fts-index.js";
 
 export interface TruncationResult {
   truncated: boolean;
@@ -26,9 +29,19 @@ export interface ReadArtifactParams {
   artifactId: string;
 }
 
+export interface SearchArtifactParams {
+  tenantId: string;
+  artifactId: string;
+  query: string;
+  limit?: number;
+  contextLines?: number;
+}
+
 export interface ArtifactStore {
   save(params: SaveArtifactParams): Promise<SaveArtifactResult>;
   read(params: ReadArtifactParams): Promise<string | null>;
+  search?(params: SearchArtifactParams): Promise<ArtifactSearchResult | null>;
+  close?(): void;
 }
 
 const SAFE_SEGMENT = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -43,7 +56,7 @@ function assertSafeSegment(value: string, label: string): string {
 
 /**
  * Keep the first 60% and last 40% of an oversized output, inserting a compact pointer
- * to the persisted full artifact so LLM context windows and prefix caches stay intact.
+ * to the persisted full artifact and FTS5 search handle so context windows stay lean.
  */
 export function truncateHeadTail6040(
   text: string,
@@ -67,7 +80,9 @@ export function truncateHeadTail6040(
 
   const head = text.slice(0, headChars);
   const tail = tailChars > 0 ? text.slice(originalChars - tailChars) : "";
-  const marker = `\n\n...[truncated ${omittedChars} chars; full output saved to ${artifactUri}]...\n\n`;
+  const marker =
+    `\n\n...[truncated ${omittedChars} chars; full output saved to ${artifactUri} ` +
+    `(search via gatekeeper__search_artifact or GET ${artifactUri}/search?q=...)]...\n\n`;
 
   return {
     truncated: true,
@@ -79,13 +94,22 @@ export function truncateHeadTail6040(
 }
 
 /**
- * Local filesystem ArtifactStore partitioned by tenant directory to enforce isolation.
+ * Local filesystem ArtifactStore partitioned by tenant directory, paired with
+ * an automatic SQLite FTS5 line-level index for fast on-demand snippet recall.
  */
 export class LocalFileArtifactStore implements ArtifactStore {
   private readonly baseDir: string;
+  private ftsIndex: ArtifactFtsIndex | null = null;
 
   constructor(baseDir: string) {
     this.baseDir = path.resolve(baseDir);
+  }
+
+  private getFtsIndex(): ArtifactFtsIndex {
+    if (!this.ftsIndex) {
+      this.ftsIndex = new ArtifactFtsIndex(path.join(this.baseDir, "fts-index.db"));
+    }
+    return this.ftsIndex;
   }
 
   async save(params: SaveArtifactParams): Promise<SaveArtifactResult> {
@@ -98,6 +122,12 @@ export class LocalFileArtifactStore implements ArtifactStore {
     const filePath = path.join(tenantDir, `${artifactId}.json`);
     const bytes = Buffer.byteLength(params.content, "utf8");
     await writeFile(filePath, params.content, "utf8");
+
+    this.getFtsIndex().indexArtifact({
+      tenantId: tenantSegment,
+      artifactId,
+      content: params.content,
+    });
 
     return {
       artifactId,
@@ -125,5 +155,50 @@ export class LocalFileArtifactStore implements ArtifactStore {
       }
       throw err;
     }
+  }
+
+  async search(params: SearchArtifactParams): Promise<ArtifactSearchResult | null> {
+    let tenantSegment: string;
+    let artifactId: string;
+    try {
+      tenantSegment = assertSafeSegment(params.tenantId, "tenantId");
+      artifactId = assertSafeSegment(params.artifactId, "artifactId");
+    } catch {
+      return null;
+    }
+
+    // Enforce tenant ownership: if the artifact file doesn't exist under this tenant, return null (404).
+    const existing = await this.read({ tenantId: tenantSegment, artifactId });
+    if (existing === null) {
+      return null;
+    }
+
+    const index = this.getFtsIndex();
+    let result = index.search({
+      tenantId: tenantSegment,
+      artifactId,
+      query: params.query,
+      limit: params.limit,
+      contextLines: params.contextLines,
+    });
+
+    // Lazy backfill if an artifact existed on disk before FTS5 indexing was enabled
+    if (result.totalLines === 0 && existing.length > 0) {
+      index.indexArtifact({ tenantId: tenantSegment, artifactId, content: existing });
+      result = index.search({
+        tenantId: tenantSegment,
+        artifactId,
+        query: params.query,
+        limit: params.limit,
+        contextLines: params.contextLines,
+      });
+    }
+
+    return result;
+  }
+
+  close(): void {
+    this.ftsIndex?.close();
+    this.ftsIndex = null;
   }
 }

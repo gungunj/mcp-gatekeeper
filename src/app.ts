@@ -97,6 +97,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       wakeupNotifier: deps.wakeupNotifier,
       policyEngine: deps.policyEngine,
       rateLimiter: deps.rateLimiter,
+      artifactStore: deps.artifactStore,
     });
   }
 

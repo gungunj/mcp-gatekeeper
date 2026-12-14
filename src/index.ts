@@ -138,6 +138,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
       await worker.stop();
       await upstreamRegistry.closeAll();
       await app.close();
+      artifactStore.close();
       await cleanupResources();
       process.exit(0);
     } catch (err) {
