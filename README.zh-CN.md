@@ -22,7 +22,9 @@
 | Headless 审批（Webhook / IM 机器人 / REST API / 可选控制台） | ❌ | ❌ | ✅ Transactional Outbox + HMAC |
 | 进程崩溃 / 断线重连防重复写入 | ❌ | ❌ | ✅ 幂等键 + `SKIP LOCKED` + `fence_token` |
 | 超长工具输出防撑爆上下文 & 保 Prefix Cache | ❌ | ❌ | ✅ 60/40 截断落盘 Artifact（**实测省 77.9% Token**） |
-| 多租户安全隔离 & 限流熔断 | ❌ | ❌ | ✅ JWT 双 Token 轮换 + Redis 吊销 + 令牌桶 + 三态熔断 |
+| 多租户安全隔离 & 限流熔断 | ❌ | ❌ | ✅ JWT 双 Token 轮换 + RBAC 角色隔离（防 Agent 自审批）+ 令牌桶 + 三态熔断 |
+| 参数深度检查 & 运行时输出 DLP 脱敏 | ❌ | ❌ | ✅ SSRF/RCE 硬拦截（`403`）、通用工具内破坏性 SQL 升级审批、自动擦除 AWS/JWT/PEM 密钥 |
+| 审计日志、可观测与动态上游管理 | ❌ | ❌ | ✅ 不可变 `audit_logs`、Prometheus + OTel GenAI、Slack/飞书/钉钉 Webhook、`/api/upstreams` 热管理 |
 
 ---
 
@@ -68,7 +70,7 @@ pnpm run demo
 
 | 指标 | 实测结果 |
 | :--- | :--- |
-| 自动化测试套件 | **51/51 全部通过**（含零依赖 SQLite 与真实 MySQL/Redis） |
+| 自动化测试套件 | **58/58 全部通过**（含零依赖 SQLite 与真实 MySQL/Redis） |
 | `pass@1` / `pass^3`（20 用例 × 3 轮） | **100.0% / 100.0%** |
 | 本地只读 MCP 延迟 | `p50 = 0.27ms`，`p95 = 11.18ms` |
 | 60/40 超长落盘上下文压缩 | `103,767 -> 22,905 chars`（节省 **77.93% / ~20,216 tokens**） |

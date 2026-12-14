@@ -85,6 +85,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     const outboxDispatcher = new OutboxWebhookDispatcher({
       pool: mysqlPool,
       webhookUrl: config.webhook.approvalUrl,
+      webhookFormat: config.webhook.format,
       signingSecret: config.webhook.signingSecret,
       timeoutMs: config.webhook.timeoutMs,
     });

@@ -7,7 +7,7 @@
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-51%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
+[![Tests](https://img.shields.io/badge/Tests-58%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
 
 ![MCP-Gatekeeper Live Demo](./docs/demo.gif)
 
@@ -27,7 +27,9 @@ Most MCP security tools stop at **pre-run static linting** (scanning `mcp.json` 
 | Headless approval (Webhook / Slack / IM Bot / REST / Dashboard) | ❌ | ❌ | ✅ Transactional Outbox + HMAC signing |
 | Crash-safe execution without double-writes | ❌ | ❌ | ✅ Idempotency key + `SKIP LOCKED` + `fence_token` |
 | Oversized output context & Prompt Cache protection | ❌ | ❌ | ✅ 60/40 head-tail truncation + Artifact store (**-77.9% tokens**) |
-| Multi-tenant isolation, rate limiting & circuit breaking | ❌ | ❌ | ✅ Rotating JWT + Redis revoke + Lua token bucket + 3-state CB |
+| Multi-tenant isolation, rate limiting & circuit breaking | ❌ | ❌ | ✅ Rotating JWT + RBAC (`agent`/`approver`/`admin`) + Lua rate limit + 3-state CB |
+| Deep argument inspection & runtime output DLP | ❌ | ❌ | ✅ Hard-block SSRF/RCE (`403`), escalate destructive SQL, scrub AWS/JWT/PEM secrets |
+| Real-time observability & dynamic upstream management | ❌ | ❌ | ✅ Immutable Audit Logs, Prometheus + OTel GenAI, Slack/Feishu/DingTalk webhooks, `/api/upstreams` |
 
 ---
 

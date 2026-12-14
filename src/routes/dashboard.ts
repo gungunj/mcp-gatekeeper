@@ -36,9 +36,9 @@ const DASHBOARD_HTML = `<!doctype html>
     th, td { text-align:left; padding:8px 10px; border-bottom:1px solid #1e293b; vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
     .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:#334155; }
-    .pill.SUCCEEDED, .pill.APPROVED, .pill.CLOSED, .pill.ALLOWED, .pill.OK { background:#14532d; color:#86efac; }
+    .pill.SUCCEEDED, .pill.APPROVED, .pill.CLOSED, .pill.ALLOW, .pill.ALLOWED, .pill.OK { background:#14532d; color:#86efac; }
     .pill.PENDING_APPROVAL, .pill.PENDING, .pill.HALF_OPEN, .pill.QUEUED, .pill.RUNNING { background:#78350f; color:#fde68a; }
-    .pill.FAILED, .pill.REJECTED, .pill.EXPIRED, .pill.OPEN, .pill.DENIED, .pill.ERROR { background:#7f1d1d; color:#fca5a5; }
+    .pill.FAILED, .pill.REJECTED, .pill.EXPIRED, .pill.OPEN, .pill.DENY, .pill.DENIED, .pill.ERROR { background:#7f1d1d; color:#fca5a5; }
     .live-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#475569; margin-right:6px; }
     .live-dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
     pre { background:#020617; padding:12px; border-radius:8px; overflow:auto; max-height:360px; font-size:12px; margin:8px 0 0; border:1px solid #1e293b; }
@@ -104,6 +104,19 @@ const DASHBOARD_HTML = `<!doctype html>
       <section class="card">
         <h2>Circuit Breakers &amp; Registered Upstreams</h2>
         <div id="upstreamsSummary" class="sub" style="margin-bottom:8px">Upstreams: -</div>
+        <div class="row">
+          <input id="upName" placeholder="Name (e.g. billing-mcp)" />
+          <select id="upTransport">
+            <option value="streamable-http">streamable-http</option>
+            <option value="stdio">stdio</option>
+          </select>
+          <input id="upTarget" style="min-width:260px" placeholder="URL (https://...) or stdio command" />
+          <button id="addUpstreamBtn">+ Register Upstream</button>
+        </div>
+        <table style="margin-bottom:12px">
+          <thead><tr><th>Name</th><th>Transport</th><th>Target</th><th>Connected</th><th>Action</th></tr></thead>
+          <tbody id="upstreamsBody"><tr><td colspan="5" class="sub">Connect to load upstreams</td></tr></tbody>
+        </table>
         <pre id="breakersPre">{}</pre>
       </section>
     </div>
@@ -297,12 +310,25 @@ const DASHBOARD_HTML = `<!doctype html>
 
       // Audit logs require approver/admin; degrade gracefully for agent tokens
       try {
+        const upRes = await api("/api/upstreams");
+        const ups = upRes.upstreams || [];
+        document.getElementById("upstreamsBody").innerHTML = ups.length
+          ? ups.map((u) =>
+              "<tr><td class='mono'>" + esc(u.name) + "</td><td>" + esc(u.transport) +
+              "</td><td class='mono'>" + esc(u.target) + "</td><td>" + (u.connected ? "yes" : "lazy") +
+              "</td><td><button class='sec' onclick=\\"probeUpstream('" + esc(u.name) + "')\\">Probe</button> " +
+              "<button class='err' onclick=\\"deleteUpstream('" + esc(u.name) + "')\\">Delete</button></td></tr>"
+            ).join("")
+          : "<tr><td colspan='5' class='sub'>No upstream MCP servers registered</td></tr>";
+      } catch {}
+
+      try {
         const auditRes = await api("/api/audit-logs?limit=40");
         const logs = auditRes.logs || [];
         document.getElementById("auditBody").innerHTML = logs.length
           ? logs.map((l) =>
               "<tr><td class='mono'>" + esc(l.createdAt) + "</td><td class='mono'>" + esc(l.action) +
-              "</td><td>" + esc(l.actorSubject) + "</td><td>" + esc(l.actorRole) +
+              "</td><td>" + esc(l.actor) + "</td><td>" + esc(l.actorRole) +
               "</td><td class='mono'>" + esc(l.resourceType + ":" + (l.resourceId || "-")) +
               "</td><td><span class='pill " + esc(l.outcome) + "'>" + esc(l.outcome) + "</span></td></tr>"
             ).join("")
@@ -421,6 +447,43 @@ const DASHBOARD_HTML = `<!doctype html>
     window.deletePolicy = async (id) => {
       try {
         await api("/api/policies/" + id, { method: "DELETE" });
+        await refresh();
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+
+    window.probeUpstream = async (name) => {
+      try {
+        const res = await api("/api/upstreams/" + encodeURIComponent(name) + "/probe", { method: "POST" });
+        alert(res.ok ? ("OK (" + res.latencyMs + "ms): " + res.toolCount + " tools [" + res.tools.join(", ") + "]") : ("Probe failed: " + res.error));
+        await refresh();
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+
+    window.deleteUpstream = async (name) => {
+      try {
+        await api("/api/upstreams/" + encodeURIComponent(name), { method: "DELETE" });
+        await refresh();
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+
+    document.getElementById("addUpstreamBtn").onclick = async () => {
+      const name = document.getElementById("upName").value.trim();
+      const transport = document.getElementById("upTransport").value;
+      const target = document.getElementById("upTarget").value.trim();
+      if (!name || !target) return;
+      const body = transport === "streamable-http"
+        ? { name, transport, url: target }
+        : { name, transport, command: target };
+      try {
+        await api("/api/upstreams", { method: "POST", body: JSON.stringify(body) });
+        document.getElementById("upName").value = "";
+        document.getElementById("upTarget").value = "";
         await refresh();
       } catch (err) {
         alert(err.message);

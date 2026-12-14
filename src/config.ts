@@ -3,6 +3,7 @@ import {
   parseUpstreamServers,
   type UpstreamServerConfig,
 } from "./mcp/upstream-config.js";
+import type { WebhookFormat } from "./outbox/webhook-formatters.js";
 
 export type StorageMode = "mysql" | "sqlite";
 
@@ -47,6 +48,7 @@ export interface AppConfig {
   };
   webhook: {
     approvalUrl: string | null;
+    format: WebhookFormat;
     signingSecret: string | null;
     timeoutMs: number;
   };
@@ -88,6 +90,21 @@ function parseBoolEnv(name: string, fallback: boolean): boolean {
   if (raw === "true" || raw === "1") return true;
   if (raw === "false" || raw === "0") return false;
   throw new Error(`Invalid boolean for ${name}: ${raw}`);
+}
+
+function parseWebhookFormat(raw: string | undefined): WebhookFormat {
+  const normalized = (raw || "generic").trim().toLowerCase();
+  if (
+    normalized === "generic" ||
+    normalized === "slack" ||
+    normalized === "feishu" ||
+    normalized === "dingtalk"
+  ) {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid APPROVAL_WEBHOOK_FORMAT: ${normalized} (expected generic|slack|feishu|dingtalk)`,
+  );
 }
 
 /**
@@ -138,6 +155,7 @@ export function loadConfig(): AppConfig {
     },
     webhook: {
       approvalUrl: process.env.APPROVAL_WEBHOOK_URL?.trim() || null,
+      format: parseWebhookFormat(process.env.APPROVAL_WEBHOOK_FORMAT),
       signingSecret: process.env.APPROVAL_WEBHOOK_SECRET?.trim() || null,
       timeoutMs: parseIntEnv("APPROVAL_WEBHOOK_TIMEOUT_MS", 5_000),
     },

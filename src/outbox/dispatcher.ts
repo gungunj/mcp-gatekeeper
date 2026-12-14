@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import type mysql from "mysql2/promise";
+import { formatWebhookPayload, type WebhookFormat } from "./webhook-formatters.js";
 
 export type OutboxStatus = "PENDING" | "DELIVERED" | "FAILED";
 
@@ -36,6 +37,7 @@ export type OutboxDeliverFn = (
 export interface OutboxDispatcherOptions {
   pool: mysql.Pool;
   webhookUrl?: string | null;
+  webhookFormat?: WebhookFormat;
   signingSecret?: string | null;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -79,6 +81,7 @@ export function computeWebhookSignature(secret: string, rawBody: string): string
 export class OutboxWebhookDispatcher {
   private readonly pool: mysql.Pool;
   private readonly webhookUrl: string | null;
+  private readonly webhookFormat: WebhookFormat;
   private readonly signingSecret: string | null;
   private readonly timeoutMs: number;
   private readonly pollIntervalMs: number;
@@ -94,6 +97,7 @@ export class OutboxWebhookDispatcher {
   constructor(options: OutboxDispatcherOptions) {
     this.pool = options.pool;
     this.webhookUrl = options.webhookUrl ?? null;
+    this.webhookFormat = options.webhookFormat ?? "generic";
     this.signingSecret = options.signingSecret ?? null;
     this.timeoutMs = options.timeoutMs ?? 5_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 1_000;
@@ -114,7 +118,8 @@ export class OutboxWebhookDispatcher {
     const event = await this.claimNextEvent();
     if (!event) return false;
 
-    const rawBody = JSON.stringify(event.payload);
+    const formattedPayload = formatWebhookPayload(this.webhookFormat, event);
+    const rawBody = JSON.stringify(formattedPayload);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-gatekeeper-event": event.eventType,

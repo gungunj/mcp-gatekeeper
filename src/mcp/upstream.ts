@@ -23,6 +23,22 @@ export interface StreamableHttpUpstreamServerConfig {
 
 export type UpstreamServerConfig = StdioUpstreamServerConfig | StreamableHttpUpstreamServerConfig;
 
+export interface UpstreamServerSummary {
+  name: string;
+  transport: "stdio" | "streamable-http";
+  target: string;
+  connected: boolean;
+}
+
+export interface UpstreamProbeResult {
+  serverName: string;
+  ok: boolean;
+  latencyMs: number;
+  toolCount: number;
+  tools: string[];
+  error?: string;
+}
+
 export interface CallUpstreamToolParams {
   serverName: string;
   toolName: string;
@@ -94,8 +110,58 @@ export class UpstreamMcpRegistry {
     this.configs.set(config.name, config);
   }
 
+  async unregister(serverName: string): Promise<boolean> {
+    const existed = this.configs.delete(serverName);
+    this.connecting.delete(serverName);
+    const active = this.connections.get(serverName);
+    if (active) {
+      this.connections.delete(serverName);
+      await active.client.close().catch(() => {});
+      await active.transport.close().catch(() => {});
+    }
+    return existed;
+  }
+
   listServerNames(): string[] {
     return Array.from(this.configs.keys());
+  }
+
+  listConfigs(): UpstreamServerSummary[] {
+    return Array.from(this.configs.values()).map((cfg) => ({
+      name: cfg.name,
+      transport: cfg.transport,
+      target:
+        cfg.transport === "stdio"
+          ? [cfg.command, ...(cfg.args ?? [])].join(" ")
+          : cfg.url,
+      connected: this.connections.has(cfg.name),
+    }));
+  }
+
+  async probeServer(serverName: string): Promise<UpstreamProbeResult> {
+    if (!this.configs.has(serverName)) {
+      throw new UpstreamNotFoundError(serverName);
+    }
+    const startedAt = Date.now();
+    try {
+      const tools = await this.listTools(serverName);
+      return {
+        serverName,
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        toolCount: tools.length,
+        tools: tools.map((t) => t.name),
+      };
+    } catch (err) {
+      return {
+        serverName,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        toolCount: 0,
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async listTools(serverName: string): Promise<Tool[]> {

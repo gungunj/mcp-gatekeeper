@@ -22,6 +22,7 @@ import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
 import { registerMetricsRoutes, registerPrometheusEndpoint } from "./routes/metrics.js";
 import { registerPolicyRoutes } from "./routes/policies.js";
+import { registerUpstreamRoutes } from "./routes/upstreams.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
 export interface HealthDependencies {
@@ -114,6 +115,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       rateLimiter: deps.rateLimiter,
       artifactStore: deps.artifactStore,
     });
+    registerUpstreamRoutes(app, deps.upstreamRegistry, deps.authService, deps.jobRepository);
   }
 
   if (deps.artifactStore) {
