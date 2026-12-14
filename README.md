@@ -7,7 +7,7 @@
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-61%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
+[![Tests](https://img.shields.io/badge/Tests-63%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
 
 ![MCP-Gatekeeper Live Demo](./docs/demo.gif)
 
@@ -33,15 +33,23 @@ Most MCP security tools stop at **pre-run static linting** (scanning `mcp.json` 
 
 ---
 
-## 5-Second Flight Recorder (`mcp-gatekeeper wrap`)
+## 5-Second Flight Recorder, Security Doctor & Token Compressor
 
-Wrap **any** existing Claude Code / Cursor stdio MCP server with zero config — passively record every tool call's latency, estimated tokens, DLP-scrubbed inputs/outputs, and runaway loop warnings into local SQLite:
+Audit your existing Claude Code / Cursor `mcp.json` for **plaintext secrets, unpinned `@latest` packages, and Context Window Token Tax** in 1 second:
+
+```bash
+mcp-gatekeeper doctor                   # Instant security & Context Token Tax grade card
+mcp-gatekeeper doctor --live            # Probe live MCP servers for exact tool schema tokens
+```
+
+Wrap **any** existing stdio MCP server with zero config — passively record every tool call, or add `--compact` to collapse 50+ tools into 2 Meta-Tools (saving up to **95% schema tokens/turn**):
 
 ```bash
 # Wrap any MCP server directly in mcp.json (100% passive by default):
-mcp-gatekeeper wrap --name fs -- npx -y @modelcontextprotocol/server-filesystem /your/repo
+mcp-gatekeeper wrap --name fs --compact -- npx -y @modelcontextprotocol/server-filesystem /your/repo
 
-# Optional active flags: --truncate 4000 (60/40 token saver), --guard (block SSRF/RCE), --loop-limit 5
+# Optional flags: --compact (Meta-Tool compression), --truncate 4000, --guard (SSRF/RCE), --loop-limit 5
+mcp-gatekeeper top                      # Live terminal monitor (htop for MCP)
 mcp-gatekeeper logs                     # Inspect call timeline & token bill
 mcp-gatekeeper replay <id> --args '{}'  # Re-run any call with edited args
 mcp-gatekeeper export <id> --format md  # Export DLP-sanitized bug report

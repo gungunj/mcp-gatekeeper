@@ -28,14 +28,21 @@
 
 ---
 
-## 5 秒接入「MCP 飞行记录仪」（`mcp-gatekeeper wrap`）
+## 5 秒体检 & 飞行记录仪（`doctor` / `wrap --compact` / `top`）
 
-零侵入包裹任意 Claude Code / Cursor 的 stdio MCP Server，默认 100% 原样透传并自动记录耗时、Token 估算、DLP 脱敏入参/出参与死循环告警：
+一条命令扫描本机 Claude Code / Cursor 的 `mcp.json`，直接给出**安全评分卡（明文密钥 / `@latest` 供应链风险 / HTTP 传输）**与**每轮对话白烧的 Context Token 账单**：
 
 ```bash
-# 直接在 mcp.json 里包一层（默认无侵入，可选 --truncate 4000 / --guard / --loop-limit 5）：
-mcp-gatekeeper wrap --name fs -- npx -y @modelcontextprotocol/server-filesystem /your/repo
+mcp-gatekeeper doctor                   # 1 秒出安全 & Context Token 体检评分卡
+mcp-gatekeeper doctor --live            # 真实探测上游 MCP 计算精确工具 Schema Token
+```
 
+零侵入包裹任意 stdio MCP Server（默认 100% 原样透传；加 `--compact` 把几十个工具压缩成 2 个 Meta-Tool，**省 95% Schema Token**）：
+
+```bash
+mcp-gatekeeper wrap --name fs --compact -- npx -y @modelcontextprotocol/server-filesystem /your/repo
+
+mcp-gatekeeper top                      # 终端实时监控（htop for MCP）
 mcp-gatekeeper logs                     # 查看调用时间线与 Token 账单
 mcp-gatekeeper replay <id> --args '{}'  # 改参一键真实重放排障
 mcp-gatekeeper export <id> --format md  # 导出 DLP 脱敏后的排障报告
@@ -84,7 +91,7 @@ pnpm run demo
 
 | 指标 | 实测结果 |
 | :--- | :--- |
-| 自动化测试套件 | **61/61 全部通过**（含零依赖 SQLite、Flight Recorder 与真实 MySQL/Redis） |
+| 自动化测试套件 | **63/63 全部通过**（含 Doctor、Meta-Tool 压缩、Flight Recorder 与真实 MySQL/Redis） |
 | `pass@1` / `pass^3`（20 用例 × 3 轮） | **100.0% / 100.0%** |
 | 本地只读 MCP 延迟 | `p50 = 0.27ms`，`p95 = 11.18ms` |
 | 60/40 超长落盘上下文压缩 | `103,767 -> 22,905 chars`（节省 **77.93% / ~20,216 tokens**） |

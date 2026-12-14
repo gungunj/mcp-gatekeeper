@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { truncateHeadTail6040 } from "../artifacts/store.js";
 import { inspectToolArguments } from "../security/arg-inspector.js";
 import { scrubCallToolResultDlp, scrubTextDlp } from "../security/dlp.js";
@@ -23,6 +23,8 @@ export interface StdioWrapOptions {
   truncateChars?: number | null;
   /** Opt-in: hard-block SSRF/RCE arguments before forwarding to child. */
   guard?: boolean;
+  /** Opt-in: collapse tools/list into 2 Meta-Tools (discover + invoke) to cut schema tokens by up to 95%. */
+  compact?: boolean;
   /** Consecutive identical calls before emitting a loop warning (default: 3). */
   loopWarnThreshold?: number;
   /** Opt-in: hard-stop runaway loops once consecutive identical calls reach this limit. */
@@ -135,7 +137,7 @@ export class StdioFlightProxy {
   private readonly opts: Required<
     Pick<
       StdioWrapOptions,
-      "serverName" | "command" | "args" | "cwd" | "dbPath" | "guard" | "loopWarnThreshold"
+      "serverName" | "command" | "args" | "cwd" | "dbPath" | "guard" | "compact" | "loopWarnThreshold"
     >
   > & {
     truncateChars: number | null;
@@ -148,6 +150,8 @@ export class StdioFlightProxy {
   private readonly sessionId = randomUUID();
   private readonly store: FlightRecorderStore;
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly pendingListIds = new Set<string>();
+  private cachedTools: Tool[] = [];
   private child: ChildProcessWithoutNullStreams | null = null;
   private lastCallHash: string | null = null;
   private consecutiveRepeats = 0;
@@ -164,6 +168,7 @@ export class StdioFlightProxy {
       dbPath: options.dbPath || DEFAULT_FLIGHT_DB_PATH,
       truncateChars: options.truncateChars ?? null,
       guard: options.guard ?? false,
+      compact: options.compact ?? false,
       loopWarnThreshold: options.loopWarnThreshold ?? 3,
       loopLimit: options.loopLimit ?? null,
       hostInput: options.hostInput ?? process.stdin,
@@ -262,16 +267,101 @@ export class StdioFlightProxy {
       return;
     }
 
+    if (this.opts.compact && msg.method === "tools/list" && msg.id !== undefined && msg.id !== null) {
+      this.pendingListIds.add(String(msg.id));
+      this.forwardToChild(line);
+      return;
+    }
+
     if (msg.method === "tools/call" && msg.params && typeof msg.params === "object") {
-      const toolName =
+      let toolName =
         typeof msg.params.name === "string" ? msg.params.name : "unknown_tool";
-      const toolArgs =
+      let toolArgs =
         msg.params.arguments &&
         typeof msg.params.arguments === "object" &&
         !Array.isArray(msg.params.arguments)
           ? (msg.params.arguments as Record<string, unknown>)
           : {};
-      const requestChars = line.length;
+
+      // Compact Meta-Tool 1: discover_tools (answered locally from cached schemas)
+      if (this.opts.compact && toolName === "gatekeeper_discover_tools") {
+        const query = typeof toolArgs.query === "string" ? toolArgs.query.trim().toLowerCase() : "";
+        const rawLimit = typeof toolArgs.limit === "number" ? toolArgs.limit : 5;
+        const limit = Math.max(1, Math.min(Math.round(rawLimit), 20));
+        const tokens = query.split(/\s+/).filter(Boolean);
+
+        const scored = this.cachedTools
+          .map((t) => {
+            if (tokens.length === 0) return { tool: t, score: 1 };
+            const hay = `${t.name} ${t.description ?? ""}`.toLowerCase();
+            let s = 0;
+            for (const tok of tokens) {
+              if (t.name.toLowerCase().includes(tok)) s += 3;
+              if (hay.includes(tok)) s += 1;
+            }
+            return { tool: t, score: s };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, limit)
+          .map((x) => x.tool);
+
+        if (msg.id !== undefined) {
+          this.sendHostJson({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify(
+                    {
+                      totalAvailableTools: this.cachedTools.length,
+                      matchedCount: scored.length,
+                      tools: scored,
+                    },
+                    null,
+                    2,
+                  ),
+                },
+              ],
+            },
+          });
+        }
+        return;
+      }
+
+      // Compact Meta-Tool 2: invoke_tool (transparently rewrites to real upstream tools/call)
+      let outboundLine = line;
+      if (this.opts.compact && toolName === "gatekeeper_invoke_tool") {
+        const targetName = typeof toolArgs.name === "string" ? toolArgs.name.trim() : "";
+        if (!targetName) {
+          if (msg.id !== undefined) {
+            this.sendHostJson({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32602, message: "gatekeeper_invoke_tool requires a non-empty 'name'" },
+            });
+          }
+          return;
+        }
+        const targetArgs =
+          toolArgs.arguments &&
+          typeof toolArgs.arguments === "object" &&
+          !Array.isArray(toolArgs.arguments)
+            ? (toolArgs.arguments as Record<string, unknown>)
+            : {};
+        toolName = targetName;
+        toolArgs = targetArgs;
+        outboundLine = JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          method: "tools/call",
+          params: { name: toolName, arguments: toolArgs },
+        });
+      }
+
+      const requestChars = outboundLine.length;
 
       // 1. Runaway loop tracking
       const fp = fingerprintCall(toolName, toolArgs);
@@ -361,6 +451,8 @@ export class StdioFlightProxy {
           loopWarning,
         });
       }
+      this.forwardToChild(outboundLine);
+      return;
     }
 
     this.forwardToChild(line);
@@ -376,6 +468,54 @@ export class StdioFlightProxy {
     }
 
     const idKey = msg.id !== undefined && msg.id !== null ? String(msg.id) : null;
+
+    // Intercept tools/list response in --compact mode and collapse into 2 Meta-Tools
+    if (idKey && this.pendingListIds.has(idKey)) {
+      this.pendingListIds.delete(idKey);
+      const rawTools =
+        msg.result &&
+        typeof msg.result === "object" &&
+        Array.isArray((msg.result as { tools?: unknown }).tools)
+          ? ((msg.result as { tools: Tool[] }).tools)
+          : [];
+      this.cachedTools = rawTools;
+      const compactTools: Tool[] = [
+        {
+          name: "gatekeeper_discover_tools",
+          description: `Search ${rawTools.length} available tools on "${this.opts.serverName}" by keyword to retrieve their full JSON schemas on demand.`,
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "Keyword or intent (leave empty to list top tools)" },
+              limit: { type: "number", description: "Max tools to return (default 5)" },
+            },
+          },
+        },
+        {
+          name: "gatekeeper_invoke_tool",
+          description: `Invoke any discovered tool on "${this.opts.serverName}" by name with its arguments.`,
+          inputSchema: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Exact tool name from gatekeeper_discover_tools" },
+              arguments: { type: "object", description: "Tool arguments JSON object" },
+            },
+            required: ["name"],
+          },
+        },
+      ];
+      const compactMsg = { ...msg, result: { tools: compactTools } };
+      const compactLine = JSON.stringify(compactMsg);
+      const savedChars = Math.max(0, line.length - compactLine.length);
+      if (savedChars > 0) {
+        this.opts.diagnosticOutput.write(
+          `[mcp-gatekeeper] --compact collapsed ${rawTools.length} tools -> 2 meta-tools (saved ${savedChars} chars / ~${Math.round(savedChars / 4)} tokens/turn)\n`,
+        );
+      }
+      this.opts.hostOutput.write(`${compactLine}\n`);
+      return;
+    }
+
     const pending = idKey ? this.pendingCalls.get(idKey) : undefined;
     if (!pending || !idKey) {
       this.opts.hostOutput.write(`${line}\n`);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatDoctorReport, runDoctor } from "./cli/doctor.js";
 import { runInit } from "./cli/init.js";
 import { startGateway } from "./index.js";
 import { exportRecording } from "./recorder/export.js";
@@ -30,16 +31,19 @@ function printHelp(): void {
   console.log(
     `MCP-Gatekeeper — MCP Flight Recorder & Runtime Firewall\n\n` +
       `Usage:\n` +
-      `  mcp-gatekeeper wrap [opts] -- <cmd> [args]  Wrap any stdio MCP server & record every call\n` +
-      `  mcp-gatekeeper logs [opts]                  List recorded MCP calls from Flight Recorder\n` +
-      `  mcp-gatekeeper replay <id> [--args '{}']    Replay a recorded call (optionally editing args)\n` +
-      `  mcp-gatekeeper export <id> [--format md]    Export a DLP-sanitized bug report (md|json)\n` +
-      `  mcp-gatekeeper ui [--port 3000]             Launch local Flight Recorder & Firewall console\n` +
-      `  mcp-gatekeeper [start] [--mysql]            Start full gateway (defaults to SQLite mode)\n` +
-      `  mcp-gatekeeper init [opts]                  Scan mcp.json, back it up, and wrap upstreams\n\n` +
+      `  mcp-gatekeeper doctor [--config <path>] [--live]  Audit mcp.json security & Context Token Tax\n` +
+      `  mcp-gatekeeper wrap [opts] -- <cmd> [args]        Wrap any stdio MCP server & record every call\n` +
+      `  mcp-gatekeeper top [--db <path>]                  Live terminal monitor (htop for MCP)\n` +
+      `  mcp-gatekeeper logs [opts]                        List recorded MCP calls from Flight Recorder\n` +
+      `  mcp-gatekeeper replay <id> [--args '{}']          Replay a recorded call (optionally editing args)\n` +
+      `  mcp-gatekeeper export <id> [--format md]          Export a DLP-sanitized bug report (md|json)\n` +
+      `  mcp-gatekeeper ui [--port 3000]                   Launch local Flight Recorder & Firewall console\n` +
+      `  mcp-gatekeeper [start] [--mysql]                  Start full gateway (defaults to SQLite mode)\n` +
+      `  mcp-gatekeeper init [opts]                        Scan mcp.json, back it up, and wrap upstreams\n\n` +
       `Wrap options:\n` +
       `  --name <server>       Logical server name in recordings\n` +
       `  --db <path>           Flight Recorder SQLite path (default: ${DEFAULT_FLIGHT_DB_PATH})\n` +
+      `  --compact             Collapse tools/list into 2 Meta-Tools (saves up to 95% schema tokens)\n` +
       `  --truncate <chars>    Opt-in 60/40 truncation for oversized tool outputs\n` +
       `  --guard               Opt-in SSRF/RCE hard block before forwarding to child\n` +
       `  --loop-limit <n>      Opt-in hard brake after N identical consecutive calls\n`,
@@ -51,7 +55,62 @@ async function main(): Promise<void> {
   const subcommand = args[0];
 
   if (!subcommand || args.includes("--help") || args.includes("-h")) {
-    if (subcommand === "wrap") {
+    if (subcommand === "doctor") {
+    const report = await runDoctor({
+      configPath: readFlagValue(args, "--config"),
+      live: args.includes("--live"),
+    });
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    return;
+  }
+
+  if (subcommand === "top") {
+    const dbPath =
+      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
+    const intervalMs = Math.max(300, readIntFlag(args, "--interval") ?? 1000);
+    const store = new FlightRecorderStore(dbPath);
+    const render = () => {
+      const stats = store.getStats();
+      const recent = store.list({ limit: 12 });
+      process.stdout.write("\x1Bc");
+      console.log(
+        `MCP-Gatekeeper TOP (${dbPath})  ·  Press Ctrl+C to exit\n` +
+          `Calls: ${stats.totalCalls} | Errors: ${stats.errorCount} | Blocked: ${stats.blockedCount} | ` +
+          `Avg: ${stats.avgDurationMs}ms | Est Tokens: ~${stats.totalEstTokens} (Saved ~${stats.estSavedTokens}) | DLP: ${stats.totalDlpRedactions}\n`,
+      );
+      if (recent.length === 0) {
+        console.log("Waiting for MCP traffic... Wrap a server with: mcp-gatekeeper wrap -- <cmd>");
+        return;
+      }
+      console.log("ID        STATUS         LATENCY   TOKENS   SERVER__TOOL");
+      console.log("-".repeat(76));
+      for (const r of recent) {
+        console.log(
+          `${r.id.slice(0, 8)}  ${r.status.padEnd(13)}  ${String(r.durationMs + "ms").padStart(7)}  ` +
+            `~${String(r.estTokens).padStart(6)}   ${r.serverName}__${r.toolName}` +
+            (r.loopWarning ? " [LOOP]" : ""),
+        );
+      }
+    };
+    render();
+    const timer = setInterval(render, intervalMs);
+    await new Promise<void>((resolve) => {
+      const stop = () => {
+        clearInterval(timer);
+        store.close();
+        resolve();
+      };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    });
+    return;
+  }
+
+  if (subcommand === "wrap") {
       // Allow child command's own --help after `--`
       const sep = args.indexOf("--");
       if (sep === -1 || args.indexOf("--help") < sep) {
@@ -62,6 +121,61 @@ async function main(): Promise<void> {
       printHelp();
       return;
     }
+  }
+
+  if (subcommand === "doctor") {
+    const report = await runDoctor({
+      configPath: readFlagValue(args, "--config"),
+      live: args.includes("--live"),
+    });
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    return;
+  }
+
+  if (subcommand === "top") {
+    const dbPath =
+      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
+    const intervalMs = Math.max(300, readIntFlag(args, "--interval") ?? 1000);
+    const store = new FlightRecorderStore(dbPath);
+    const render = () => {
+      const stats = store.getStats();
+      const recent = store.list({ limit: 12 });
+      process.stdout.write("\x1Bc");
+      console.log(
+        `MCP-Gatekeeper TOP (${dbPath})  ·  Press Ctrl+C to exit\n` +
+          `Calls: ${stats.totalCalls} | Errors: ${stats.errorCount} | Blocked: ${stats.blockedCount} | ` +
+          `Avg: ${stats.avgDurationMs}ms | Est Tokens: ~${stats.totalEstTokens} (Saved ~${stats.estSavedTokens}) | DLP: ${stats.totalDlpRedactions}\n`,
+      );
+      if (recent.length === 0) {
+        console.log("Waiting for MCP traffic... Wrap a server with: mcp-gatekeeper wrap -- <cmd>");
+        return;
+      }
+      console.log("ID        STATUS         LATENCY   TOKENS   SERVER__TOOL");
+      console.log("-".repeat(76));
+      for (const r of recent) {
+        console.log(
+          `${r.id.slice(0, 8)}  ${r.status.padEnd(13)}  ${String(r.durationMs + "ms").padStart(7)}  ` +
+            `~${String(r.estTokens).padStart(6)}   ${r.serverName}__${r.toolName}` +
+            (r.loopWarning ? " [LOOP]" : ""),
+        );
+      }
+    };
+    render();
+    const timer = setInterval(render, intervalMs);
+    await new Promise<void>((resolve) => {
+      const stop = () => {
+        clearInterval(timer);
+        store.close();
+        resolve();
+      };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    });
+    return;
   }
 
   if (subcommand === "wrap") {
@@ -80,6 +194,7 @@ async function main(): Promise<void> {
       command: childCmd,
       args: childArgs,
       dbPath: readFlagValue(wrapFlags, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH,
+      compact: wrapFlags.includes("--compact"),
       truncateChars: readIntFlag(wrapFlags, "--truncate") ?? null,
       guard: wrapFlags.includes("--guard"),
       loopLimit: readIntFlag(wrapFlags, "--loop-limit") ?? null,
