@@ -17,6 +17,8 @@ import {
   UpstreamMcpRegistry,
   createBuiltinReadonlyServerConfig,
 } from "./mcp/upstream.js";
+import { GenAiTracer } from "./observability/otel.js";
+import { PrometheusMetricsCollector } from "./observability/prometheus.js";
 import { OutboxWebhookDispatcher } from "./outbox/dispatcher.js";
 import { ToolPolicyEngine } from "./policy/tool-policy.js";
 import { RedisTokenBucketLimiter, type RateLimiter } from "./ratelimit/token-bucket.js";
@@ -42,6 +44,10 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   ]);
   const policyEngine = new ToolPolicyEngine();
   const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
+  const prometheusMetrics = new PrometheusMetricsCollector();
+  const genAiTracer = new GenAiTracer({
+    otlpEndpoint: config.observability.otlpEndpoint,
+  });
   const circuitBreakers = new CircuitBreakerRegistry({
     failureThreshold: config.circuitBreaker.failureThreshold,
     resetTimeoutMs: config.circuitBreaker.resetTimeoutMs,
@@ -110,10 +116,18 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   const authService = new JwtAuthService(config.auth, revocationStore);
   const worker = new JobWorker({
     repository: jobRepository,
-    handler: createMcpJobHandler(upstreamRegistry, circuitBreakers, {
-      store: artifactStore,
-      maxInlineChars: config.artifact.maxInlineChars,
-    }),
+    handler: createMcpJobHandler(
+      upstreamRegistry,
+      circuitBreakers,
+      {
+        store: artifactStore,
+        maxInlineChars: config.artifact.maxInlineChars,
+      },
+      {
+        prometheus: prometheusMetrics,
+        tracer: genAiTracer,
+      },
+    ),
     wakeupSubscriber,
   });
   const approvalExpirySweeper = new ApprovalExpirySweeper({
@@ -132,6 +146,8 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     rateLimiter,
     artifactStore,
     circuitBreakers,
+    prometheusMetrics,
+    genAiTracer,
   });
 
   let shuttingDown = false;

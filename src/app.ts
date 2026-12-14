@@ -4,6 +4,11 @@ import type { JwtAuthService } from "./auth/jwt.js";
 import type { DependencyCheckResult } from "./db/mysql.js";
 import type { JobRepository } from "./jobs/repository.js";
 import type { UpstreamMcpRegistry } from "./mcp/upstream.js";
+import type { GenAiTracer } from "./observability/otel.js";
+import {
+  PrometheusMetricsCollector,
+  registerPrometheusHooks,
+} from "./observability/prometheus.js";
 import { registerTraceHooks } from "./observability/trace.js";
 import type { ToolPolicyEngine } from "./policy/tool-policy.js";
 import type { RateLimiter } from "./ratelimit/token-bucket.js";
@@ -14,7 +19,7 @@ import { registerAuthRoutes } from "./routes/auth.js";
 import { registerDashboardRoute } from "./routes/dashboard.js";
 import { registerJobRoutes } from "./routes/jobs.js";
 import { registerMcpRoutes } from "./routes/mcp.js";
-import { registerMetricsRoutes } from "./routes/metrics.js";
+import { registerMetricsRoutes, registerPrometheusEndpoint } from "./routes/metrics.js";
 import { registerPolicyRoutes } from "./routes/policies.js";
 import type { JobWakeupNotifier } from "./worker/wakeup.js";
 
@@ -32,6 +37,8 @@ export interface AppDependencies extends HealthDependencies {
   rateLimiter?: RateLimiter;
   artifactStore?: ArtifactStore;
   circuitBreakers?: CircuitBreakerRegistry;
+  prometheusMetrics?: PrometheusMetricsCollector;
+  genAiTracer?: GenAiTracer;
 }
 
 /**
@@ -39,7 +46,10 @@ export interface AppDependencies extends HealthDependencies {
  */
 export function buildApp(deps: AppDependencies): FastifyInstance {
   const app = Fastify({ logger: true });
+  const prometheus = deps.prometheusMetrics ?? new PrometheusMetricsCollector();
   registerTraceHooks(app);
+  registerPrometheusHooks(app, prometheus);
+  registerPrometheusEndpoint(app, prometheus, deps.circuitBreakers);
 
   app.get("/health", async (_request, reply) => {
     const [mysqlCheck, redisCheck] = await Promise.all([
@@ -83,6 +93,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       jobRepository: deps.jobRepository,
       circuitBreakers: deps.circuitBreakers,
       upstreamRegistry: deps.upstreamRegistry,
+      genAiTracer: deps.genAiTracer,
     });
   }
 

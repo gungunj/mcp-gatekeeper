@@ -4,12 +4,19 @@ import {
   type ArtifactStore,
 } from "../artifacts/store.js";
 import { UpstreamNotFoundError, type UpstreamMcpRegistry } from "../mcp/upstream.js";
-import type { CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
+import type { GenAiTracer } from "../observability/otel.js";
+import type { PrometheusMetricsCollector } from "../observability/prometheus.js";
+import { CircuitOpenError, type CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
 import type { JobHandler } from "./worker.js";
 
 export interface ArtifactOffloadOptions {
   store: ArtifactStore;
   maxInlineChars: number;
+}
+
+export interface McpHandlerTelemetry {
+  prometheus?: PrometheusMetricsCollector;
+  tracer?: GenAiTracer;
 }
 
 export class NonRetryableJobError extends Error {
@@ -109,10 +116,33 @@ export function createMcpJobHandler(
   registry: Pick<UpstreamMcpRegistry, "callTool" | "listServerNames">,
   circuitBreakers?: CircuitBreakerRegistry,
   artifactOptions?: ArtifactOffloadOptions,
+  telemetry?: McpHandlerTelemetry,
 ): JobHandler {
   return async (job, { signal }) => {
+    const startedAtMs = Date.now();
+    const startedPerf = performance.now();
+
     if (!registry.listServerNames().includes(job.serverName)) {
-      throw new NonRetryableJobError(new UpstreamNotFoundError(job.serverName).message);
+      const err = new NonRetryableJobError(new UpstreamNotFoundError(job.serverName).message);
+      const durationMs = performance.now() - startedPerf;
+      telemetry?.prometheus?.recordToolCall({
+        serverName: job.serverName,
+        toolName: job.toolName,
+        outcome: "failed",
+        durationMs,
+      });
+      telemetry?.tracer?.recordToolSpan({
+        tenantId: job.tenantId,
+        jobId: job.id,
+        serverName: job.serverName,
+        toolName: job.toolName,
+        traceId: job.traceId,
+        startedAtMs,
+        endedAtMs: Date.now(),
+        status: "ERROR",
+        errorMessage: err.message,
+      });
+      throw err;
     }
 
     const invoke = () =>
@@ -135,6 +165,10 @@ export function createMcpJobHandler(
       }
 
       const rawResultJson = JSON.stringify(result);
+      let finalResultJson = rawResultJson;
+      let artifactUri: string | null = null;
+      let savedChars = 0;
+
       if (artifactOptions && rawResultJson.length > artifactOptions.maxInlineChars) {
         const saved = await artifactOptions.store.save({
           tenantId: job.tenantId,
@@ -147,17 +181,59 @@ export function createMcpJobHandler(
           saved.artifactUri,
           saved.bytes,
         );
-        return {
-          resultJson: JSON.stringify(truncatedResult),
-          artifactUri: saved.artifactUri,
-        };
+        finalResultJson = JSON.stringify(truncatedResult);
+        artifactUri = saved.artifactUri;
+        savedChars = Math.max(0, rawResultJson.length - finalResultJson.length);
       }
 
+      const durationMs = performance.now() - startedPerf;
+      telemetry?.prometheus?.recordToolCall({
+        serverName: job.serverName,
+        toolName: job.toolName,
+        outcome: "succeeded",
+        durationMs,
+        savedChars,
+      });
+      telemetry?.tracer?.recordToolSpan({
+        tenantId: job.tenantId,
+        jobId: job.id,
+        serverName: job.serverName,
+        toolName: job.toolName,
+        traceId: job.traceId,
+        startedAtMs,
+        endedAtMs: Date.now(),
+        status: "OK",
+        offloaded: artifactUri !== null,
+        savedChars,
+      });
+
       return {
-        resultJson: rawResultJson,
-        artifactUri: null,
+        resultJson: finalResultJson,
+        artifactUri,
       };
     } catch (err) {
+      const durationMs = performance.now() - startedPerf;
+      const outcome = err instanceof CircuitOpenError ? "circuit_open" : "failed";
+      const message = err instanceof Error ? err.message : String(err);
+
+      telemetry?.prometheus?.recordToolCall({
+        serverName: job.serverName,
+        toolName: job.toolName,
+        outcome,
+        durationMs,
+      });
+      telemetry?.tracer?.recordToolSpan({
+        tenantId: job.tenantId,
+        jobId: job.id,
+        serverName: job.serverName,
+        toolName: job.toolName,
+        traceId: job.traceId,
+        startedAtMs,
+        endedAtMs: Date.now(),
+        status: "ERROR",
+        errorMessage: message,
+      });
+
       if (err instanceof UpstreamNotFoundError) {
         throw new NonRetryableJobError(err.message);
       }

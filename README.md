@@ -7,7 +7,7 @@
 [![CI](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunj/mcp-gatekeeper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-44%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
+[![Tests](https://img.shields.io/badge/Tests-51%20passing-brightgreen.svg)](#benchmark--traffic-replay-eval)
 
 ![MCP-Gatekeeper Live Demo](./docs/demo.gif)
 
@@ -88,7 +88,7 @@ Replaying **20 sanitized MCP traffic cases × 3 trials** across read-only tools,
 
 | Metric | Measured Result |
 | :--- | :--- |
-| Automated Test Suite (`pnpm test`) | **44 / 44 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
+| Automated Test Suite (`pnpm test`) | **51 / 51 passing** (SQLite Lite + real MySQL 8 & Redis 7) |
 | `pass@1` | **100.0%** |
 | `pass^3` (all 3 trials consistent) | **100.0%** |
 | Local read-only MCP latency | `p50 = 0.27ms`, `p95 = 11.18ms` |
@@ -106,8 +106,9 @@ Replaying **20 sanitized MCP traffic cases × 3 trials** across read-only tools,
 | **SSE Resume** | `GET /mcp/jobs/:id/events` | Tenant-isolated disconnect resume supporting `Last-Event-ID` |
 | **Jobs** | `POST /api/jobs`, `GET /api/jobs/:id` | Canonical SHA-256 `Idempotency-Key` submission (`201` / `200` / `409`) |
 | **Approvals** | `GET /api/approvals`, `POST /api/approvals/:id/decision` | Headless `APPROVED` / `REJECTED` decision with double-click `409` & IDOR `404` |
-| **Artifacts** | `GET /api/artifacts/:id` | Tenant-isolated retrieval of full offloaded tool outputs |
-| **Observability** | `GET /api/metrics`, `GET /dashboard` | Per-tenant job/approval/outbox/circuit-breaker snapshot + optional web UI |
+| **Policies** | `GET/POST/DELETE /api/policies` | Per-tenant hot-reload `REQUIRE_APPROVAL` / `ALLOW` rules (zero restart) |
+| **Artifacts** | `GET /api/artifacts/:id`, `/search?q=...` | Full offloaded output & SQLite FTS5 line-level search (`gatekeeper__search_artifact`) |
+| **Observability** | `GET /metrics`, `/api/metrics`, `/api/traces`, `/dashboard` | Prometheus 0.0.4, OTel GenAI spans (OTLP export), tenant stats & optional web UI |
 
 ---
 

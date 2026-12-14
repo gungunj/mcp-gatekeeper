@@ -67,6 +67,9 @@ export interface AppConfig {
     defaultTtlMs: number;
     expiryScanIntervalMs: number;
   };
+  observability: {
+    otlpEndpoint: string | null;
+  };
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -154,6 +157,9 @@ export function loadConfig(): AppConfig {
     approval: {
       defaultTtlMs: parseIntEnv("APPROVAL_TTL_MS", 1_800_000),
       expiryScanIntervalMs: parseIntEnv("APPROVAL_EXPIRY_SCAN_INTERVAL_MS", 10_000),
+    },
+    observability: {
+      otlpEndpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || null,
     },
   };
 }
