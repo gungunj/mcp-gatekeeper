@@ -48,6 +48,96 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: MetricsRouteDe
       });
     },
   );
+
+  app.get<{ Querystring: { intervalMs?: string; once?: string } }>(
+    "/api/events/stream",
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const tenantId = request.auth!.tenantId;
+      const parsedInterval = Number.parseInt(request.query.intervalMs ?? "2000", 10);
+      const intervalMs = Math.max(
+        200,
+        Math.min(Number.isFinite(parsedInterval) ? parsedInterval : 2000, 15_000),
+      );
+      const once = request.query.once === "1" || request.query.once === "true";
+
+      const buildPayload = async (): Promise<string> => {
+        const summary = await deps.jobRepository.getTenantMetrics(tenantId);
+        return JSON.stringify({
+          tenantId,
+          timestamp: new Date().toISOString(),
+          jobsByStatus: summary.jobsByStatus,
+          approvalsByStatus: summary.approvalsByStatus,
+          artifactsOffloaded: summary.artifactsOffloaded,
+          latestJobId: summary.recentJobs[0]?.id ?? null,
+        });
+      };
+
+      if (once) {
+        const data = await buildPayload();
+        return reply
+          .code(200)
+          .header("content-type", "text/event-stream; charset=utf-8")
+          .header("cache-control", "no-cache")
+          .send(`event: snapshot\ndata: ${data}\n\n`);
+      }
+
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+
+      let closed = false;
+      let lastSignature = "";
+
+      const pushIfChanged = async (force: boolean): Promise<void> => {
+        if (closed || reply.raw.writableEnded) {
+          return;
+        }
+        try {
+          const summary = await deps.jobRepository.getTenantMetrics(tenantId);
+          const signature = JSON.stringify({
+            j: summary.jobsByStatus,
+            a: summary.approvalsByStatus,
+            f: summary.artifactsOffloaded,
+            l: summary.recentJobs[0]?.id ?? null,
+            s: summary.recentJobs[0]?.status ?? null,
+          });
+          if (force || signature !== lastSignature) {
+            lastSignature = signature;
+            const payload = JSON.stringify({
+              tenantId,
+              timestamp: new Date().toISOString(),
+              jobsByStatus: summary.jobsByStatus,
+              approvalsByStatus: summary.approvalsByStatus,
+              artifactsOffloaded: summary.artifactsOffloaded,
+              latestJobId: summary.recentJobs[0]?.id ?? null,
+            });
+            reply.raw.write(`event: snapshot\ndata: ${payload}\n\n`);
+          } else {
+            reply.raw.write(": ping\n\n");
+          }
+        } catch {
+          // Ignore transient poll errors while client stays connected
+        }
+      };
+
+      await pushIfChanged(true);
+      const timer = setInterval(() => {
+        void pushIfChanged(false);
+      }, intervalMs);
+
+      request.raw.on("close", () => {
+        closed = true;
+        clearInterval(timer);
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
+      });
+    },
+  );
 }
 
 export function registerPrometheusEndpoint(

@@ -111,7 +111,7 @@ test("GET /api/metrics returns tenant-isolated job/approval/outbox counts and ci
   assert.equal(resB.json().recentJobs.length, 0);
 });
 
-test("GET /dashboard serves the optional HTML console", async (t) => {
+test("GET /dashboard serves the multi-tab interactive console UI", async (t) => {
   const app = buildApp({
     pingMysql: async () => ({ ok: true, latencyMs: 1 }),
     pingRedis: async () => ({ ok: true, latencyMs: 1 }),
@@ -122,4 +122,37 @@ test("GET /dashboard serves the optional HTML console", async (t) => {
   assert.equal(res.statusCode, 200);
   assert.match(String(res.headers["content-type"]), /text\/html/);
   assert.match(res.body, /MCP-Gatekeeper Dashboard/);
+  assert.match(res.body, /MCP Playground/);
+  assert.match(res.body, /FTS5 Line-Level Artifact Search/);
+  assert.match(res.body, /Immutable Audit Log/);
+  assert.match(res.body, /\/api\/events\/stream/);
+});
+
+test("GET /api/events/stream enforces JWT auth and emits tenant-isolated SSE snapshot", async (t) => {
+  const tenantId = `sse-${randomUUID().slice(0, 8)}`;
+  const app = buildApp({
+    pingMysql: () => pingMysql(mysqlPool),
+    pingRedis: () => pingRedis(redisClient),
+    authService,
+    jobRepository,
+  });
+
+  t.after(async () => {
+    await app.close();
+    await cleanupTenant(tenantId);
+  });
+
+  const unauth = await app.inject({ method: "GET", url: "/api/events/stream?once=1" });
+  assert.equal(unauth.statusCode, 401);
+
+  const token = (await authService.issueTokenPair({ tenantId, subject: "ops-sse" })).accessToken;
+  const res = await app.inject({
+    method: "GET",
+    url: "/api/events/stream?once=1",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.match(String(res.headers["content-type"]), /text\/event-stream/);
+  assert.match(res.body, /event: snapshot/);
+  assert.match(res.body, new RegExp(`"tenantId":"${tenantId}"`));
 });
