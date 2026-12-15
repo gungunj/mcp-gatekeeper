@@ -15,6 +15,7 @@ import {
   Radio,
   RefreshCw,
   ScrollText,
+  Server,
   ShieldCheck,
   Sliders,
   Sun,
@@ -27,6 +28,7 @@ import { FlightRecorderTab } from "@/components/dashboard/FlightRecorderTab";
 import { JobsArtifactsTab } from "@/components/dashboard/JobsArtifactsTab";
 import { PlaygroundTab } from "@/components/dashboard/PlaygroundTab";
 import { PoliciesTab } from "@/components/dashboard/PoliciesTab";
+import { UpstreamsTab } from "@/components/dashboard/UpstreamsTab";
 import {
   Button,
   Input,
@@ -47,13 +49,14 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-type TabId = "overview" | "recorder" | "playground" | "jobs" | "policies" | "audit";
+type TabId = "overview" | "recorder" | "playground" | "jobs" | "upstreams" | "policies" | "audit";
 
 const TABS: { id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "overview", label: "Approvals & Breakers", icon: ShieldCheck },
   { id: "recorder", label: "Flight Recorder", icon: Radio },
   { id: "playground", label: "MCP Playground", icon: Terminal },
   { id: "jobs", label: "Jobs & FTS5 Search", icon: FileSearch },
+  { id: "upstreams", label: "Upstreams", icon: Server },
   { id: "policies", label: "Dynamic Policies", icon: Sliders },
   { id: "audit", label: "Audit & OTel Traces", icon: ScrollText },
 ];
@@ -327,6 +330,7 @@ export function DashboardShell() {
     overview: { count: pendingCount, warn: true },
     recorder: { count: recStats?.totalCalls ?? 0 },
     jobs: { count: recentJobs.length },
+    upstreams: { count: upstreams.length },
     policies: { count: policies.length },
   };
 
@@ -610,6 +614,16 @@ export function DashboardShell() {
           <JobsArtifactsTab
             token={token}
             jobs={recentJobs}
+            onCopy={(text, label) => void copyText(text, label)}
+            onToast={pushToast}
+          />
+        )}
+
+        {activeTab === "upstreams" && (
+          <UpstreamsTab
+            token={token}
+            upstreams={upstreams}
+            onRefresh={() => refreshAll()}
             onCopy={(text, label) => void copyText(text, label)}
             onToast={pushToast}
           />

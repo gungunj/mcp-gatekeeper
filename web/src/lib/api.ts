@@ -51,6 +51,15 @@ export interface UpstreamRecord {
   connected: boolean;
 }
 
+export interface UpstreamProbeResponse {
+  serverName: string;
+  ok: boolean;
+  latencyMs: number;
+  toolCount: number;
+  tools: string[];
+  error?: string;
+}
+
 export interface RecordingRecord {
   id: string;
   serverName: string;

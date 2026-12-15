@@ -6,8 +6,9 @@ import {
 import { UpstreamNotFoundError, type UpstreamMcpRegistry } from "../mcp/upstream.js";
 import type { GenAiTracer } from "../observability/otel.js";
 import type { PrometheusMetricsCollector } from "../observability/prometheus.js";
+import type { FlightRecorderStore } from "../recorder/store.js";
 import { CircuitOpenError, type CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
-import { scrubCallToolResultDlp } from "../security/dlp.js";
+import { scrubCallToolResultDlp, scrubTextDlp } from "../security/dlp.js";
 import type { JobHandler } from "./worker.js";
 
 export interface ArtifactOffloadOptions {
@@ -18,6 +19,32 @@ export interface ArtifactOffloadOptions {
 export interface McpHandlerTelemetry {
   prometheus?: PrometheusMetricsCollector;
   tracer?: GenAiTracer;
+  flightRecorder?: FlightRecorderStore;
+}
+
+function scrubArgsForRecording(args: Record<string, unknown>): {
+  safeArgs: Record<string, unknown>;
+  requestChars: number;
+  redactions: number;
+} {
+  const raw = JSON.stringify(args ?? {});
+  const scrubbed = scrubTextDlp(raw);
+  if (scrubbed.redactedCount === 0) {
+    return { safeArgs: args ?? {}, requestChars: raw.length, redactions: 0 };
+  }
+  try {
+    return {
+      safeArgs: JSON.parse(scrubbed.text) as Record<string, unknown>,
+      requestChars: raw.length,
+      redactions: scrubbed.redactedCount,
+    };
+  } catch {
+    return {
+      safeArgs: { _redacted: scrubbed.text },
+      requestChars: raw.length,
+      redactions: scrubbed.redactedCount,
+    };
+  }
 }
 
 export class NonRetryableJobError extends Error {
@@ -212,6 +239,32 @@ export function createMcpJobHandler(
         savedChars,
       });
 
+      if (telemetry?.flightRecorder) {
+        try {
+          const req = scrubArgsForRecording(job.arguments);
+          telemetry.flightRecorder.record({
+            tenantId: job.tenantId,
+            sessionId: job.traceId || `job-${job.id.slice(0, 8)}`,
+            serverName: job.serverName,
+            command: "gateway",
+            args: [],
+            cwd: process.cwd(),
+            method: "tools/call",
+            toolName: job.toolName,
+            arguments: req.safeArgs,
+            response: JSON.parse(finalResultJson) as unknown,
+            status: "OK",
+            durationMs,
+            requestChars: req.requestChars,
+            responseChars: finalResultJson.length,
+            savedChars,
+            dlpRedactions: req.redactions + dlpScrubbed.redactedCount,
+          });
+        } catch {
+          // Best-effort recording: never fail the tool execution path
+        }
+      }
+
       return {
         resultJson: finalResultJson,
         artifactUri,
@@ -238,6 +291,32 @@ export function createMcpJobHandler(
         status: "ERROR",
         errorMessage: message,
       });
+
+      if (telemetry?.flightRecorder) {
+        try {
+          const req = scrubArgsForRecording(job.arguments);
+          telemetry.flightRecorder.record({
+            tenantId: job.tenantId,
+            sessionId: job.traceId || `job-${job.id.slice(0, 8)}`,
+            serverName: job.serverName,
+            command: "gateway",
+            args: [],
+            cwd: process.cwd(),
+            method: "tools/call",
+            toolName: job.toolName,
+            arguments: req.safeArgs,
+            response: null,
+            status: "ERROR",
+            errorMessage: message,
+            durationMs,
+            requestChars: req.requestChars,
+            responseChars: 0,
+            dlpRedactions: req.redactions,
+          });
+        } catch {
+          // Best-effort recording
+        }
+      }
 
       if (err instanceof UpstreamNotFoundError) {
         throw new NonRetryableJobError(err.message);

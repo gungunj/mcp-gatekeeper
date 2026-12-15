@@ -4,11 +4,13 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const DEFAULT_FLIGHT_DB_PATH = ".gatekeeper/flight-recorder.db";
+export const LOCAL_FLIGHT_TENANT_ID = "local";
 
 export type RecordingStatus = "OK" | "ERROR" | "BLOCKED" | "LOOP_DETECTED";
 
 export interface FlightRecording {
   id: string;
+  tenantId: string;
   sessionId: string;
   serverName: string;
   command: string;
@@ -32,6 +34,7 @@ export interface FlightRecording {
 }
 
 export interface CreateRecordingInput {
+  tenantId?: string;
   sessionId: string;
   serverName: string;
   command: string;
@@ -54,11 +57,19 @@ export interface CreateRecordingInput {
 }
 
 export interface ListRecordingsFilter {
+  tenantId?: string;
+  /** When true alongside tenantId, also include local CLI `wrap` recordings (`tenant_id = 'local'`). */
+  includeLocal?: boolean;
   serverName?: string;
   toolName?: string;
   status?: RecordingStatus;
   search?: string;
   limit?: number;
+}
+
+export interface RecordingScopeFilter {
+  tenantId?: string;
+  includeLocal?: boolean;
 }
 
 export interface FlightRecorderStats {
@@ -76,6 +87,7 @@ export interface FlightRecorderStats {
 
 interface RecordingRow {
   id: string;
+  tenant_id: string | null;
   session_id: string;
   server_name: string;
   command: string;
@@ -110,6 +122,7 @@ function safeParseJson<T>(raw: string | null, fallback: T): T {
 function mapRow(row: RecordingRow): FlightRecording {
   return {
     id: row.id,
+    tenantId: row.tenant_id || LOCAL_FLIGHT_TENANT_ID,
     sessionId: row.session_id,
     serverName: row.server_name,
     command: row.command,
@@ -157,6 +170,7 @@ export class FlightRecorderStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS flight_recordings (
         id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'local',
         session_id TEXT NOT NULL,
         server_name TEXT NOT NULL,
         command TEXT NOT NULL,
@@ -184,25 +198,53 @@ export class FlightRecorderStore {
       CREATE INDEX IF NOT EXISTS idx_fr_tool ON flight_recordings (tool_name, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_fr_status ON flight_recordings (status, created_at DESC);
     `);
+
+    // Idempotent schema migration for pre-existing databases without tenant_id
+    const cols = this.db
+      .prepare(`PRAGMA table_info(flight_recordings)`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "tenant_id")) {
+      this.db.exec(
+        `ALTER TABLE flight_recordings ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';`,
+      );
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_fr_tenant ON flight_recordings (tenant_id, created_at DESC);`,
+    );
+  }
+
+  private buildScopeClause(
+    scope?: RecordingScopeFilter,
+  ): { clause: string | null; params: string[] } {
+    if (!scope?.tenantId) return { clause: null, params: [] };
+    if (scope.includeLocal && scope.tenantId !== LOCAL_FLIGHT_TENANT_ID) {
+      return {
+        clause: "(tenant_id = ? OR tenant_id = ?)",
+        params: [scope.tenantId, LOCAL_FLIGHT_TENANT_ID],
+      };
+    }
+    return { clause: "tenant_id = ?", params: [scope.tenantId] };
   }
 
   record(input: CreateRecordingInput): FlightRecording {
     const id = randomUUID();
     const createdAt = new Date().toISOString();
+    const tenantId = input.tenantId?.trim() || LOCAL_FLIGHT_TENANT_ID;
     const estTokens =
       input.estTokens ?? Math.ceil((input.requestChars + input.responseChars) / 4);
 
     this.db
       .prepare(
         `INSERT INTO flight_recordings (
-           id, session_id, server_name, command, args_json, cwd, method, tool_name,
+           id, tenant_id, session_id, server_name, command, args_json, cwd, method, tool_name,
            arguments_json, response_json, status, error_message,
            duration_ms, request_chars, response_chars, saved_chars, est_tokens,
            dlp_redactions, loop_warning, replay_of_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
+        tenantId,
         input.sessionId,
         input.serverName,
         input.command,
@@ -228,19 +270,24 @@ export class FlightRecorderStore {
     return this.getById(id)!;
   }
 
-  getById(idOrPrefix: string): FlightRecording | null {
+  getById(idOrPrefix: string, scope?: RecordingScopeFilter): FlightRecording | null {
     const trimmed = idOrPrefix.trim();
     if (!trimmed) return null;
 
+    const scopeSql = this.buildScopeClause(scope);
+    const scopeSuffix = scopeSql.clause ? ` AND ${scopeSql.clause}` : "";
+
     const exact = this.db
-      .prepare(`SELECT * FROM flight_recordings WHERE id = ? LIMIT 1`)
-      .get(trimmed) as RecordingRow | undefined;
+      .prepare(`SELECT * FROM flight_recordings WHERE id = ?${scopeSuffix} LIMIT 1`)
+      .get(trimmed, ...scopeSql.params) as RecordingRow | undefined;
     if (exact) return mapRow(exact);
 
     // Allow short-prefix lookup (e.g., first 8 chars from CLI logs)
     const rows = this.db
-      .prepare(`SELECT * FROM flight_recordings WHERE id LIKE ? ORDER BY created_at DESC LIMIT 2`)
-      .all(`${trimmed}%`) as unknown as RecordingRow[];
+      .prepare(
+        `SELECT * FROM flight_recordings WHERE id LIKE ?${scopeSuffix} ORDER BY created_at DESC LIMIT 2`,
+      )
+      .all(`${trimmed}%`, ...scopeSql.params) as unknown as RecordingRow[];
     if (rows.length === 1) return mapRow(rows[0]!);
     return null;
   }
@@ -248,6 +295,12 @@ export class FlightRecorderStore {
   list(filter: ListRecordingsFilter = {}): FlightRecording[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
+
+    const scopeSql = this.buildScopeClause(filter);
+    if (scopeSql.clause) {
+      clauses.push(scopeSql.clause);
+      params.push(...scopeSql.params);
+    }
 
     if (filter.serverName) {
       clauses.push("server_name = ?");
@@ -282,7 +335,10 @@ export class FlightRecorderStore {
     return rows.map(mapRow);
   }
 
-  getStats(): FlightRecorderStats {
+  getStats(scope?: RecordingScopeFilter): FlightRecorderStats {
+    const scopeSql = this.buildScopeClause(scope);
+    const where = scopeSql.clause ? `WHERE ${scopeSql.clause}` : "";
+
     const agg = this.db
       .prepare(
         `SELECT
@@ -294,9 +350,9 @@ export class FlightRecorderStore {
            SUM(est_tokens) AS total_est_tokens,
            SUM(saved_chars) AS total_saved_chars,
            SUM(dlp_redactions) AS total_dlp_redactions
-         FROM flight_recordings`,
+         FROM flight_recordings ${where}`,
       )
-      .get() as {
+      .get(...scopeSql.params) as {
       total_calls: number;
       error_count: number | null;
       blocked_count: number | null;
@@ -310,12 +366,12 @@ export class FlightRecorderStore {
     const topRows = this.db
       .prepare(
         `SELECT server_name, tool_name, COUNT(*) AS cnt, AVG(duration_ms) AS avg_ms
-         FROM flight_recordings
+         FROM flight_recordings ${where}
          GROUP BY server_name, tool_name
          ORDER BY cnt DESC
          LIMIT 8`,
       )
-      .all() as Array<{
+      .all(...scopeSql.params) as Array<{
       server_name: string;
       tool_name: string;
       cnt: number;

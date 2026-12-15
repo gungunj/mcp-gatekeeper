@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { UpstreamMcpRegistry } from "../mcp/upstream.js";
 import { scrubCallToolResultDlp, scrubTextDlp } from "../security/dlp.js";
-import type { FlightRecorderStore, FlightRecording } from "./store.js";
+import type {
+  FlightRecorderStore,
+  FlightRecording,
+  RecordingScopeFilter,
+} from "./store.js";
 
 export class RecordingNotFoundError extends Error {
   constructor(idOrPrefix: string) {
@@ -13,6 +17,9 @@ export class RecordingNotFoundError extends Error {
 export interface ReplayOptions {
   overrideArgs?: Record<string, unknown>;
   timeoutMs?: number;
+  scope?: RecordingScopeFilter;
+  /** Optional live gateway registry used to replay gateway-captured recordings (`command === "gateway"`). */
+  upstreamRegistry?: Pick<UpstreamMcpRegistry, "callTool">;
 }
 
 export interface ReplayResult {
@@ -30,7 +37,7 @@ export async function replayRecording(
   idOrPrefix: string,
   options: ReplayOptions = {},
 ): Promise<ReplayResult> {
-  const original = store.getById(idOrPrefix);
+  const original = store.getById(idOrPrefix, options.scope);
   if (!original) {
     throw new RecordingNotFoundError(idOrPrefix);
   }
@@ -47,19 +54,24 @@ export async function replayRecording(
     }
   }
 
-  const registry = new UpstreamMcpRegistry([
-    {
-      name: original.serverName,
-      transport: "stdio",
-      command: original.command,
-      args: original.args,
-      cwd: original.cwd,
-    },
-  ]);
+  const useGatewayRegistry =
+    original.command === "gateway" && options.upstreamRegistry !== undefined;
+  const ephemeralRegistry = useGatewayRegistry
+    ? null
+    : new UpstreamMcpRegistry([
+        {
+          name: original.serverName,
+          transport: "stdio",
+          command: original.command,
+          args: original.args,
+          cwd: original.cwd,
+        },
+      ]);
+  const targetRegistry = useGatewayRegistry ? options.upstreamRegistry! : ephemeralRegistry!;
 
   const startedAt = Date.now();
   try {
-    const rawResult = await registry.callTool({
+    const rawResult = await targetRegistry.callTool({
       serverName: original.serverName,
       toolName: original.toolName,
       arguments: effectiveArgs,
@@ -71,6 +83,7 @@ export async function replayRecording(
     const isErr = Boolean(rawResult.isError);
 
     const replayed = store.record({
+      tenantId: original.tenantId,
       sessionId: `replay-${randomUUID().slice(0, 8)}`,
       serverName: original.serverName,
       command: original.command,
@@ -95,6 +108,7 @@ export async function replayRecording(
     const durationMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : String(err);
     const replayed = store.record({
+      tenantId: original.tenantId,
       sessionId: `replay-${randomUUID().slice(0, 8)}`,
       serverName: original.serverName,
       command: original.command,
@@ -114,6 +128,8 @@ export async function replayRecording(
     });
     return { original, replayed, changed: true };
   } finally {
-    await registry.closeAll();
+    if (ephemeralRegistry) {
+      await ephemeralRegistry.closeAll();
+    }
   }
 }

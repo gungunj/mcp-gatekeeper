@@ -15,7 +15,9 @@ import {
   createTenantRateLimitPreHandler,
   type RateLimiter,
 } from "../ratelimit/token-bucket.js";
+import type { FlightRecorderStore } from "../recorder/store.js";
 import { inspectToolArguments } from "../security/arg-inspector.js";
+import { scrubTextDlp } from "../security/dlp.js";
 import type { JobWakeupNotifier } from "../worker/wakeup.js";
 
 const DEFAULT_WAIT_MS = 5_000;
@@ -211,6 +213,7 @@ export interface McpProxyRouteDeps {
   policyEngine?: ToolPolicyEngine;
   rateLimiter?: RateLimiter;
   artifactStore?: ArtifactStore;
+  flightRecorderStore?: FlightRecorderStore;
   defaultWaitMs?: number;
   maxWaitMs?: number;
   pollIntervalMs?: number;
@@ -424,6 +427,40 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
             matchedPath: argInspection.matchedPath,
           },
         });
+        if (deps.flightRecorderStore) {
+          try {
+            const rawArgs = JSON.stringify(toolArgs);
+            const scrubbed = scrubTextDlp(rawArgs);
+            let safeArgs: Record<string, unknown> = toolArgs;
+            if (scrubbed.redactedCount > 0) {
+              try {
+                safeArgs = JSON.parse(scrubbed.text) as Record<string, unknown>;
+              } catch {
+                safeArgs = { _redacted: scrubbed.text };
+              }
+            }
+            deps.flightRecorderStore.record({
+              tenantId,
+              sessionId: readHeader(request, "x-trace-id") ?? request.traceId,
+              serverName: parsedTarget.serverName,
+              command: "gateway",
+              args: [],
+              cwd: process.cwd(),
+              method: "tools/call",
+              toolName: parsedTarget.toolName,
+              arguments: safeArgs,
+              response: null,
+              status: "BLOCKED",
+              errorMessage: `${argInspection.ruleId}: ${argInspection.reason}`,
+              durationMs: 0,
+              requestChars: rawArgs.length,
+              responseChars: 0,
+              dlpRedactions: scrubbed.redactedCount,
+            });
+          } catch {
+            // Best-effort recording
+          }
+        }
         return reply.code(403).send(
           jsonRpcError(rpcId, -32003, argInspection.reason || "Blocked by argument security policy", {
             ruleId: argInspection.ruleId,

@@ -126,6 +126,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       policyEngine: deps.policyEngine,
       rateLimiter: deps.rateLimiter,
       artifactStore: deps.artifactStore,
+      flightRecorderStore: deps.flightRecorderStore,
       ...deps.mcpTiming,
     });
     registerUpstreamRoutes(app, deps.upstreamRegistry, deps.authService, deps.jobRepository, {
@@ -141,7 +142,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   }
 
   if (deps.flightRecorderStore && deps.authService) {
-    registerRecordingRoutes(app, deps.flightRecorderStore, deps.authService);
+    registerRecordingRoutes(
+      app,
+      deps.flightRecorderStore,
+      deps.authService,
+      deps.upstreamRegistry,
+    );
   }
 
   registerDashboardRoute(app);

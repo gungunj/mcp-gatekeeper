@@ -4,18 +4,20 @@ import {
   createRequireAuthPreHandler,
   createRequireRolePreHandler,
 } from "../auth/middleware.js";
+import type { UpstreamMcpRegistry } from "../mcp/upstream.js";
 import { exportRecording } from "../recorder/export.js";
 import { RecordingNotFoundError, replayRecording } from "../recorder/replay.js";
 import type { FlightRecorderStore, RecordingStatus } from "../recorder/store.js";
 
 /**
  * Flight Recorder REST API (`/api/recordings`) for browsing, replaying,
- * and exporting DLP-sanitized MCP call traces captured by `mcp-gatekeeper wrap`.
+ * and exporting DLP-sanitized MCP call traces captured by `mcp-gatekeeper wrap` or the gateway.
  */
 export function registerRecordingRoutes(
   app: FastifyInstance,
   store: FlightRecorderStore,
   authService: JwtAuthService,
+  upstreamRegistry?: UpstreamMcpRegistry,
 ): void {
   const requireAuth = createRequireAuthPreHandler(authService);
   const requireApproverOrAdmin = createRequireRolePreHandler(["approver", "admin"]);
@@ -29,11 +31,13 @@ export function registerRecordingRoutes(
       limit?: string;
     };
   }>("/api/recordings", { preHandler: requireAuth }, async (request, reply) => {
+    const scope = { tenantId: request.auth!.tenantId, includeLocal: true };
     const parsedLimit = Number.parseInt(request.query.limit ?? "50", 10);
     const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
     const status = request.query.status?.trim() as RecordingStatus | undefined;
 
     const recordings = store.list({
+      ...scope,
       serverName: request.query.server?.trim() || undefined,
       toolName: request.query.tool?.trim() || undefined,
       status: status || undefined,
@@ -42,7 +46,7 @@ export function registerRecordingRoutes(
     });
 
     return reply.code(200).send({
-      stats: store.getStats(),
+      stats: store.getStats(scope),
       count: recordings.length,
       recordings,
     });
@@ -52,7 +56,8 @@ export function registerRecordingRoutes(
     "/api/recordings/:id",
     { preHandler: requireAuth },
     async (request, reply) => {
-      const rec = store.getById(request.params.id);
+      const scope = { tenantId: request.auth!.tenantId, includeLocal: true };
+      const rec = store.getById(request.params.id, scope);
       if (!rec) {
         return reply.code(404).send({
           error: "RECORDING_NOT_FOUND",
@@ -70,6 +75,7 @@ export function registerRecordingRoutes(
     "/api/recordings/:id/replay",
     { preHandler: [requireAuth, requireApproverOrAdmin] },
     async (request, reply) => {
+      const scope = { tenantId: request.auth!.tenantId, includeLocal: true };
       try {
         const overrideArgs =
           request.body &&
@@ -80,7 +86,11 @@ export function registerRecordingRoutes(
             ? request.body.arguments
             : undefined;
 
-        const result = await replayRecording(store, request.params.id, { overrideArgs });
+        const result = await replayRecording(store, request.params.id, {
+          overrideArgs,
+          scope,
+          upstreamRegistry,
+        });
         return reply.code(200).send(result);
       } catch (err) {
         if (err instanceof RecordingNotFoundError) {
@@ -98,7 +108,8 @@ export function registerRecordingRoutes(
     Params: { id: string };
     Querystring: { format?: string };
   }>("/api/recordings/:id/export", { preHandler: requireAuth }, async (request, reply) => {
-    const rec = store.getById(request.params.id);
+    const scope = { tenantId: request.auth!.tenantId, includeLocal: true };
+    const rec = store.getById(request.params.id, scope);
     if (!rec) {
       return reply.code(404).send({
         error: "RECORDING_NOT_FOUND",

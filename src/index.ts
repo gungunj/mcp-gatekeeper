@@ -133,6 +133,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
       {
         prometheus: prometheusMetrics,
         tracer: genAiTracer,
+        flightRecorder: flightRecorderStore,
       },
     ),
     wakeupSubscriber,
