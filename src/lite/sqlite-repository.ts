@@ -4,14 +4,19 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DependencyCheckResult } from "../db/mysql.js";
 import { computeJobRequestHash } from "../jobs/hash.js";
-import type {
-  OutboxEventRecord,
-  OutboxStatus,
-  OutboxStore,
-} from "../outbox/dispatcher.js";
+import {
+  mapApprovalRow,
+  mapJobRow,
+  toIsoString,
+  type ApprovalRowData,
+  type JobRowData,
+} from "../jobs/mappers.js";
 import {
   ApprovalAlreadyDecidedError,
   ApprovalNotFoundError,
+  DEFAULT_APPROVAL_TTL_MS,
+  DEFAULT_JOB_MAX_ATTEMPTS,
+  DEFAULT_JOB_TIMEOUT_MS,
   IdempotencyConflictError,
   type ApprovalRecord,
   type ApprovalStatus,
@@ -33,97 +38,22 @@ import {
   type RenewLeaseParams,
   type TenantMetricsSummary,
   type UpsertPolicyRuleInput,
-} from "../jobs/repository.js";
+} from "../jobs/types.js";
+import type {
+  OutboxEventRecord,
+  OutboxStatus,
+  OutboxStore,
+} from "../outbox/dispatcher.js";
 import type { PolicyAction, StoredPolicyRule } from "../policy/tool-policy.js";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_APPROVAL_TTL_MS = 1_800_000;
+const DEFAULT_TIMEOUT_MS = DEFAULT_JOB_TIMEOUT_MS;
+const DEFAULT_MAX_ATTEMPTS = DEFAULT_JOB_MAX_ATTEMPTS;
 
-interface SqliteJobRow {
-  id: string;
-  tenant_id: string;
-  idempotency_key: string;
-  request_hash: string;
-  server_name: string;
-  tool_name: string;
-  arguments_json: string;
-  trace_id: string | null;
-  status: JobStatus;
-  timeout_ms: number;
-  queued_at: string | null;
-  available_at: string;
-  lease_owner: string | null;
-  lease_expires_at: string | null;
-  fence_token: number;
-  attempt_count: number;
-  max_attempts: number;
-  result_json: string | null;
-  artifact_uri: string | null;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-interface SqliteApprovalRow {
-  id: string;
-  job_id: string;
-  tenant_id: string;
-  policy_rule: string;
-  status: ApprovalStatus;
-  decided_by: string | null;
-  decision_reason: string | null;
-  decided_at: string | null;
-  expires_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
+type SqliteJobRow = JobRowData;
+type SqliteApprovalRow = ApprovalRowData;
 
 function nowIso(offsetMs = 0): string {
   return new Date(Date.now() + offsetMs).toISOString();
-}
-
-function mapJobRow(row: SqliteJobRow): JobRecord {
-  return {
-    id: row.id,
-    tenantId: row.tenant_id,
-    idempotencyKey: row.idempotency_key,
-    requestHash: row.request_hash,
-    serverName: row.server_name,
-    toolName: row.tool_name,
-    arguments: JSON.parse(row.arguments_json) as Record<string, unknown>,
-    traceId: row.trace_id,
-    status: row.status,
-    timeoutMs: Number(row.timeout_ms),
-    queuedAt: row.queued_at,
-    availableAt: row.available_at,
-    leaseOwner: row.lease_owner,
-    leaseExpiresAt: row.lease_expires_at,
-    fenceToken: Number(row.fence_token),
-    attemptCount: Number(row.attempt_count),
-    maxAttempts: Number(row.max_attempts),
-    resultJson: row.result_json,
-    artifactUri: row.artifact_uri,
-    errorMessage: row.error_message,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function mapApprovalRow(row: SqliteApprovalRow): ApprovalRecord {
-  return {
-    id: row.id,
-    jobId: row.job_id,
-    tenantId: row.tenant_id,
-    policyRule: row.policy_rule,
-    status: row.status,
-    decidedBy: row.decided_by,
-    decisionReason: row.decision_reason,
-    decidedAt: row.decided_at,
-    expiresAt: row.expires_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
@@ -780,7 +710,7 @@ export class SqliteJobRepository implements JobRepository {
         attemptCount: Number(row.attempt_count),
         artifactUri: row.artifact_uri,
         traceId: row.trace_id,
-        createdAt: row.created_at,
+        createdAt: toIsoString(row.created_at)!,
       })),
     };
   }

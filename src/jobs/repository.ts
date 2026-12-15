@@ -1,363 +1,55 @@
 import { randomUUID } from "node:crypto";
 import type mysql from "mysql2/promise";
-import type { PolicyAction, StoredPolicyRule } from "../policy/tool-policy.js";
+import type { StoredPolicyRule } from "../policy/tool-policy.js";
 import { computeJobRequestHash } from "./hash.js";
+import {
+  mapApprovalRow,
+  mapAuditLogRow,
+  mapJobRow,
+  mapPolicyRuleRow,
+  toIsoString,
+  type ApprovalRowData,
+  type AuditLogRowData,
+  type JobRowData,
+  type PolicyRuleRowData,
+} from "./mappers.js";
+import {
+  ApprovalAlreadyDecidedError,
+  ApprovalNotFoundError,
+  DEFAULT_APPROVAL_TTL_MS,
+  DEFAULT_JOB_MAX_ATTEMPTS,
+  DEFAULT_JOB_TIMEOUT_MS,
+  IdempotencyConflictError,
+  type ApprovalRecord,
+  type ApprovalStatus,
+  type AuditLogRecord,
+  type ClaimJobParams,
+  type CompleteJobParams,
+  type CreateAuditLogInput,
+  type CreateJobInput,
+  type CreateJobResult,
+  type DecideApprovalParams,
+  type DecideApprovalResult,
+  type FailJobOutcome,
+  type FailJobParams,
+  type JobRecord,
+  type JobRepository,
+  type JobStatus,
+  type JobWithApproval,
+  type RenewLeaseParams,
+  type TenantMetricsSummary,
+  type UpsertPolicyRuleInput,
+} from "./types.js";
 
-export type JobStatus =
-  | "QUEUED"
-  | "PENDING_APPROVAL"
-  | "RUNNING"
-  | "SUCCEEDED"
-  | "FAILED"
-  | "REJECTED"
-  | "CANCELLED";
+export * from "./types.js";
 
-export type ApprovalStatus = "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
+type JobRow = JobRowData & mysql.RowDataPacket;
+type ApprovalRow = ApprovalRowData & mysql.RowDataPacket;
+type PolicyRuleRow = PolicyRuleRowData & mysql.RowDataPacket;
+type AuditLogRow = AuditLogRowData & mysql.RowDataPacket;
 
-export interface JobRecord {
-  id: string;
-  tenantId: string;
-  idempotencyKey: string;
-  requestHash: string;
-  serverName: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
-  traceId: string | null;
-  status: JobStatus;
-  timeoutMs: number;
-  queuedAt: string | null;
-  availableAt: string;
-  leaseOwner: string | null;
-  leaseExpiresAt: string | null;
-  fenceToken: number;
-  attemptCount: number;
-  maxAttempts: number;
-  resultJson: string | null;
-  artifactUri: string | null;
-  errorMessage: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ApprovalRecord {
-  id: string;
-  jobId: string;
-  tenantId: string;
-  policyRule: string;
-  status: ApprovalStatus;
-  decidedBy: string | null;
-  decisionReason: string | null;
-  decidedAt: string | null;
-  expiresAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface CreateJobInput {
-  tenantId: string;
-  idempotencyKey: string;
-  serverName: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
-  traceId?: string | null;
-  timeoutMs?: number;
-  maxAttempts?: number;
-  requireApproval?: boolean;
-  policyRule?: string | null;
-  approvalTtlMs?: number;
-}
-
-export interface JobWithApproval {
-  job: JobRecord;
-  approval: ApprovalRecord | null;
-}
-
-export interface CreateJobResult extends JobWithApproval {
-  created: boolean;
-}
-
-export class IdempotencyConflictError extends Error {
-  readonly existingJobId: string;
-  readonly tenantId: string;
-  readonly idempotencyKey: string;
-
-  constructor(params: { existingJobId: string; tenantId: string; idempotencyKey: string }) {
-    super(
-      `Idempotency key "${params.idempotencyKey}" was already used with a different request payload`,
-    );
-    this.name = "IdempotencyConflictError";
-    this.existingJobId = params.existingJobId;
-    this.tenantId = params.tenantId;
-    this.idempotencyKey = params.idempotencyKey;
-  }
-}
-
-export class ApprovalNotFoundError extends Error {
-  constructor(approvalId: string) {
-    super(`Approval "${approvalId}" not found`);
-    this.name = "ApprovalNotFoundError";
-  }
-}
-
-export class ApprovalAlreadyDecidedError extends Error {
-  readonly currentStatus: ApprovalStatus;
-
-  constructor(approvalId: string, currentStatus: ApprovalStatus) {
-    super(`Approval "${approvalId}" is already ${currentStatus}`);
-    this.name = "ApprovalAlreadyDecidedError";
-    this.currentStatus = currentStatus;
-  }
-}
-
-export interface DecideApprovalParams {
-  tenantId: string;
-  approvalId: string;
-  decision: "APPROVED" | "REJECTED";
-  decidedBy: string;
-  reason?: string | null;
-}
-
-export interface DecideApprovalResult {
-  approval: ApprovalRecord;
-  job: JobRecord;
-}
-
-export interface TenantMetricsSummary {
-  jobsByStatus: Record<string, number>;
-  approvalsByStatus: Record<string, number>;
-  outboxByStatus: Record<string, number>;
-  artifactsOffloaded: number;
-  recentJobs: Array<{
-    id: string;
-    serverName: string;
-    toolName: string;
-    status: JobStatus;
-    attemptCount: number;
-    artifactUri: string | null;
-    traceId: string | null;
-    createdAt: string;
-  }>;
-}
-
-export interface ClaimJobParams {
-  workerId: string;
-  leaseMs: number;
-  tenantId?: string;
-}
-
-export interface RenewLeaseParams {
-  jobId: string;
-  fenceToken: number;
-  leaseMs: number;
-}
-
-export interface CompleteJobParams {
-  jobId: string;
-  fenceToken: number;
-  resultJson: string;
-  artifactUri?: string | null;
-}
-
-export interface FailJobParams {
-  jobId: string;
-  fenceToken: number;
-  errorMessage: string;
-  retryable?: boolean;
-  retryDelayMs?: number;
-}
-
-export type FailJobOutcome = "REQUEUED" | "FAILED" | "STALE";
-
-export interface UpsertPolicyRuleInput {
-  tenantId: string;
-  serverName: string;
-  toolPattern: string;
-  action: PolicyAction;
-  policyRule: string;
-}
-
-export type AuditOutcome =
-  | "ALLOW"
-  | "DENY"
-  | "PAUSED"
-  | "APPROVED"
-  | "REJECTED"
-  | "EXPIRED"
-  | "ERROR";
-
-export interface AuditLogRecord {
-  id: string;
-  tenantId: string;
-  actor: string;
-  actorRole: string;
-  action: string;
-  resourceType: string;
-  resourceId: string;
-  outcome: AuditOutcome;
-  traceId: string | null;
-  details: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface CreateAuditLogInput {
-  tenantId: string;
-  actor: string;
-  actorRole: string;
-  action: string;
-  resourceType: string;
-  resourceId: string;
-  outcome: AuditOutcome;
-  traceId?: string | null;
-  details?: Record<string, unknown>;
-}
-
-export interface JobRepository {
-  createIdempotent(input: CreateJobInput): Promise<CreateJobResult>;
-  getById(tenantId: string, jobId: string): Promise<JobWithApproval | null>;
-  claimNextJob(params: ClaimJobParams): Promise<JobRecord | null>;
-  renewLease(params: RenewLeaseParams): Promise<boolean>;
-  completeJob(params: CompleteJobParams): Promise<boolean>;
-  failJob(params: FailJobParams): Promise<FailJobOutcome>;
-  listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]>;
-  getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null>;
-  decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
-  expirePendingApprovals(limit?: number): Promise<number>;
-  getTenantMetrics(tenantId: string): Promise<TenantMetricsSummary>;
-  listPolicyRules(tenantId: string): Promise<StoredPolicyRule[]>;
-  upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule>;
-  deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean>;
-  recordAuditLog(input: CreateAuditLogInput): Promise<void>;
-  listAuditLogs(
-    tenantId: string,
-    options?: { action?: string; limit?: number },
-  ): Promise<AuditLogRecord[]>;
-}
-
-interface JobRow extends mysql.RowDataPacket {
-  id: string;
-  tenant_id: string;
-  idempotency_key: string;
-  request_hash: string;
-  server_name: string;
-  tool_name: string;
-  arguments_json: unknown;
-  trace_id: string | null;
-  status: JobStatus;
-  timeout_ms: number;
-  queued_at: Date | string | null;
-  available_at: Date | string;
-  lease_owner: string | null;
-  lease_expires_at: Date | string | null;
-  fence_token: number | string;
-  attempt_count: number;
-  max_attempts: number;
-  result_json: string | null;
-  artifact_uri: string | null;
-  error_message: string | null;
-  created_at: Date | string;
-  updated_at: Date | string;
-}
-
-interface ApprovalRow extends mysql.RowDataPacket {
-  id: string;
-  job_id: string;
-  tenant_id: string;
-  policy_rule: string;
-  status: ApprovalStatus;
-  decided_by: string | null;
-  decision_reason: string | null;
-  decided_at: Date | string | null;
-  expires_at: Date | string | null;
-  created_at: Date | string;
-  updated_at: Date | string;
-}
-
-interface PolicyRuleRow extends mysql.RowDataPacket {
-  id: string;
-  tenant_id: string;
-  server_name: string;
-  tool_pattern: string;
-  action: PolicyAction;
-  policy_rule: string;
-  created_at: Date | string;
-  updated_at: Date | string;
-}
-
-interface AuditLogRow extends mysql.RowDataPacket {
-  id: string;
-  tenant_id: string;
-  actor: string;
-  actor_role: string;
-  action: string;
-  resource_type: string;
-  resource_id: string;
-  outcome: AuditOutcome;
-  trace_id: string | null;
-  details_json: unknown;
-  created_at: Date | string;
-}
-
-const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_APPROVAL_TTL_MS = 1_800_000;
-
-function toIsoString(value: Date | string | null): string | null {
-  if (value === null) return null;
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function parseArgumentsJson(raw: unknown): Record<string, unknown> {
-  if (typeof raw === "string") {
-    return JSON.parse(raw) as Record<string, unknown>;
-  }
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
-  }
-  return {};
-}
-
-function mapJobRow(row: JobRow): JobRecord {
-  return {
-    id: row.id,
-    tenantId: row.tenant_id,
-    idempotencyKey: row.idempotency_key,
-    requestHash: row.request_hash,
-    serverName: row.server_name,
-    toolName: row.tool_name,
-    arguments: parseArgumentsJson(row.arguments_json),
-    traceId: row.trace_id,
-    status: row.status,
-    timeoutMs: Number(row.timeout_ms),
-    queuedAt: toIsoString(row.queued_at),
-    availableAt: toIsoString(row.available_at)!,
-    leaseOwner: row.lease_owner,
-    leaseExpiresAt: toIsoString(row.lease_expires_at),
-    fenceToken: Number(row.fence_token),
-    attemptCount: Number(row.attempt_count),
-    maxAttempts: Number(row.max_attempts),
-    resultJson: row.result_json,
-    artifactUri: row.artifact_uri,
-    errorMessage: row.error_message,
-    createdAt: toIsoString(row.created_at)!,
-    updatedAt: toIsoString(row.updated_at)!,
-  };
-}
-
-function mapApprovalRow(row: ApprovalRow): ApprovalRecord {
-  return {
-    id: row.id,
-    jobId: row.job_id,
-    tenantId: row.tenant_id,
-    policyRule: row.policy_rule,
-    status: row.status,
-    decidedBy: row.decided_by,
-    decisionReason: row.decision_reason,
-    decidedAt: toIsoString(row.decided_at),
-    expiresAt: toIsoString(row.expires_at),
-    createdAt: toIsoString(row.created_at)!,
-    updatedAt: toIsoString(row.updated_at)!,
-  };
-}
+const DEFAULT_TIMEOUT_MS = DEFAULT_JOB_TIMEOUT_MS;
+const DEFAULT_MAX_ATTEMPTS = DEFAULT_JOB_MAX_ATTEMPTS;
 
 function isDuplicateEntryError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -958,16 +650,7 @@ export class MysqlJobRepository implements JobRepository {
       `SELECT * FROM policy_rules WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200`,
       [tenantId],
     );
-    return rows.map((row) => ({
-      id: row.id,
-      tenantId: row.tenant_id,
-      serverName: row.server_name,
-      toolPattern: row.tool_pattern,
-      action: row.action,
-      policyRule: row.policy_rule,
-      createdAt: toIsoString(row.created_at)!,
-      updatedAt: toIsoString(row.updated_at)!,
-    }));
+    return rows.map(mapPolicyRuleRow);
   }
 
   async upsertPolicyRule(input: UpsertPolicyRuleInput): Promise<StoredPolicyRule> {
@@ -988,17 +671,7 @@ export class MysqlJobRepository implements JobRepository {
        LIMIT 1`,
       [input.tenantId, input.serverName, input.toolPattern],
     );
-    const row = rows[0]!;
-    return {
-      id: row.id,
-      tenantId: row.tenant_id,
-      serverName: row.server_name,
-      toolPattern: row.tool_pattern,
-      action: row.action,
-      policyRule: row.policy_rule,
-      createdAt: toIsoString(row.created_at)!,
-      updatedAt: toIsoString(row.updated_at)!,
-    };
+    return mapPolicyRuleRow(rows[0]!);
   }
 
   async deletePolicyRule(tenantId: string, ruleId: string): Promise<boolean> {
@@ -1046,18 +719,6 @@ export class MysqlJobRepository implements JobRepository {
           [tenantId, limit],
         );
 
-    return rows.map((row) => ({
-      id: row.id,
-      tenantId: row.tenant_id,
-      actor: row.actor,
-      actorRole: row.actor_role,
-      action: row.action,
-      resourceType: row.resource_type,
-      resourceId: row.resource_id,
-      outcome: row.outcome,
-      traceId: row.trace_id,
-      details: parseArgumentsJson(row.details_json),
-      createdAt: toIsoString(row.created_at)!,
-    }));
+    return rows.map(mapAuditLogRow);
   }
 }
