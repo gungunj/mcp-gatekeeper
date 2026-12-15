@@ -464,11 +464,23 @@ export class SqliteJobRepository implements JobRepository {
       status
         ? this.db
             .prepare(
-              `SELECT * FROM approvals WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100`,
+              `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+               FROM approvals a
+               LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+               WHERE a.tenant_id = ? AND a.status = ?
+               ORDER BY a.created_at DESC
+               LIMIT 100`,
             )
             .all(tenantId, status)
         : this.db
-            .prepare(`SELECT * FROM approvals WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100`)
+            .prepare(
+              `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+               FROM approvals a
+               LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+               WHERE a.tenant_id = ?
+               ORDER BY a.created_at DESC
+               LIMIT 100`,
+            )
             .all(tenantId)
     ) as unknown as SqliteApprovalRow[];
     return rows.map(mapApprovalRow);
@@ -476,7 +488,13 @@ export class SqliteJobRepository implements JobRepository {
 
   async getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null> {
     const row = this.db
-      .prepare(`SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1`)
+      .prepare(
+        `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+         FROM approvals a
+         LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+         WHERE a.id = ? AND a.tenant_id = ?
+         LIMIT 1`,
+      )
       .get(approvalId, tenantId) as SqliteApprovalRow | undefined;
     return row ? mapApprovalRow(row) : null;
   }

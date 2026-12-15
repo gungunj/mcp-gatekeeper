@@ -33,7 +33,12 @@ export interface ApprovalRecord {
   jobId: string;
   policyRule: string;
   status: string;
+  expiresAt?: string | null;
   createdAt: string;
+  serverName?: string;
+  toolName?: string;
+  arguments?: Record<string, unknown>;
+  traceId?: string | null;
 }
 
 export interface PolicyRuleRecord {

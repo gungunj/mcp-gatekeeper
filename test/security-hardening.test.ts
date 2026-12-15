@@ -326,3 +326,65 @@ test("toRegistryUpstreamConfig adapts both stdio and http MCP_UPSTREAM_SERVERS e
     headers: { Authorization: "Bearer tok" },
   });
 });
+
+test("GET /api/approvals enriches pending approvals with tool target, traceId, and DLP-scrubbed arguments", async (t) => {
+  const config = loadConfig();
+  const sqliteRepo = new SqliteJobRepository(":memory:");
+  const authService = new JwtAuthService(config.auth, new InMemoryTokenRevocationStore());
+
+  const app = buildApp({
+    pingMysql: () => sqliteRepo.ping(),
+    pingRedis: async () => ({ ok: true, latencyMs: 0 }),
+    authService,
+    jobRepository: sqliteRepo,
+  });
+
+  t.after(async () => {
+    await app.close();
+    sqliteRepo.close();
+  });
+
+  await sqliteRepo.createIdempotent({
+    tenantId: "appr-ctx-t1",
+    idempotencyKey: "appr-ctx-1",
+    serverName: "prod-db",
+    toolName: "drop_table",
+    arguments: {
+      table: "audit_archive",
+      note: "key=AKIAIOSFODNN7EXAMPLE",
+    },
+    traceId: "trace-appr-ctx-1",
+    requireApproval: true,
+    policyRule: "high_risk_destructive",
+  });
+
+  const approverToken = (
+    await authService.issueTokenPair({
+      tenantId: "appr-ctx-t1",
+      subject: "ops-reviewer",
+      role: "approver",
+    })
+  ).accessToken;
+
+  const res = await app.inject({
+    method: "GET",
+    url: "/api/approvals?status=PENDING",
+    headers: { authorization: `Bearer ${approverToken}` },
+  });
+  assert.equal(res.statusCode, 200);
+  const approvals = res.json().approvals as Array<{
+    serverName?: string;
+    toolName?: string;
+    traceId?: string | null;
+    expiresAt?: string | null;
+    arguments?: Record<string, unknown>;
+  }>;
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.serverName, "prod-db");
+  assert.equal(approvals[0]?.toolName, "drop_table");
+  assert.equal(approvals[0]?.traceId, "trace-appr-ctx-1");
+  assert.ok(approvals[0]?.expiresAt);
+  assert.equal(approvals[0]?.arguments?.table, "audit_archive");
+  assert.match(String(approvals[0]?.arguments?.note), /\[REDACTED_AWS_KEY\]/);
+  assert.ok(!String(approvals[0]?.arguments?.note).includes("AKIAIOSFODNN7EXAMPLE"));
+});

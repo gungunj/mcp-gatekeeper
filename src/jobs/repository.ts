@@ -407,11 +407,21 @@ export class MysqlJobRepository implements JobRepository {
   async listApprovals(tenantId: string, status?: ApprovalStatus): Promise<ApprovalRecord[]> {
     const [rows] = status
       ? await this.pool.query<ApprovalRow[]>(
-          `SELECT * FROM approvals WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100`,
+          `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+           FROM approvals a
+           LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+           WHERE a.tenant_id = ? AND a.status = ?
+           ORDER BY a.created_at DESC
+           LIMIT 100`,
           [tenantId, status],
         )
       : await this.pool.query<ApprovalRow[]>(
-          `SELECT * FROM approvals WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100`,
+          `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+           FROM approvals a
+           LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+           WHERE a.tenant_id = ?
+           ORDER BY a.created_at DESC
+           LIMIT 100`,
           [tenantId],
         );
     return rows.map(mapApprovalRow);
@@ -419,7 +429,11 @@ export class MysqlJobRepository implements JobRepository {
 
   async getApprovalById(tenantId: string, approvalId: string): Promise<ApprovalRecord | null> {
     const [rows] = await this.pool.query<ApprovalRow[]>(
-      `SELECT * FROM approvals WHERE id = ? AND tenant_id = ? LIMIT 1`,
+      `SELECT a.*, j.server_name, j.tool_name, j.arguments_json, j.trace_id
+       FROM approvals a
+       LEFT JOIN mcp_jobs j ON j.id = a.job_id AND j.tenant_id = a.tenant_id
+       WHERE a.id = ? AND a.tenant_id = ?
+       LIMIT 1`,
       [approvalId, tenantId],
     );
     const row = rows[0];

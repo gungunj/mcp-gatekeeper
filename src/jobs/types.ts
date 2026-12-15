@@ -52,6 +52,12 @@ export interface ApprovalRecord {
   expiresAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Enriched from joined `mcp_jobs` for human-in-the-loop decision context. */
+  serverName?: string;
+  toolName?: string;
+  /** DLP-scrubbed tool arguments preview for safe operator review. */
+  arguments?: Record<string, unknown>;
+  traceId?: string | null;
 }
 
 export interface CreateJobInput {

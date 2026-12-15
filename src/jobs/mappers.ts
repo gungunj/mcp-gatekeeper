@@ -1,4 +1,5 @@
 import type { PolicyAction, StoredPolicyRule } from "../policy/tool-policy.js";
+import { scrubTextDlp } from "../security/dlp.js";
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -45,6 +46,10 @@ export interface ApprovalRowData {
   expires_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  server_name?: string | null;
+  tool_name?: string | null;
+  arguments_json?: unknown;
+  trace_id?: string | null;
 }
 
 export interface PolicyRuleRowData {
@@ -127,8 +132,24 @@ export function mapJobRow(row: JobRowData): JobRecord {
   };
 }
 
+function scrubArgumentsPreview(raw: unknown): Record<string, unknown> {
+  const parsed = parseJsonObject(raw);
+  const serialized = JSON.stringify(parsed);
+  const scrubbed = scrubTextDlp(serialized);
+  if (scrubbed.redactedCount === 0) return parsed;
+  try {
+    const safe = JSON.parse(scrubbed.text) as unknown;
+    if (safe && typeof safe === "object" && !Array.isArray(safe)) {
+      return safe as Record<string, unknown>;
+    }
+  } catch {
+    // fallback below
+  }
+  return { _redacted: scrubbed.text };
+}
+
 export function mapApprovalRow(row: ApprovalRowData): ApprovalRecord {
-  return {
+  const record: ApprovalRecord = {
     id: row.id,
     jobId: row.job_id,
     tenantId: row.tenant_id,
@@ -141,6 +162,13 @@ export function mapApprovalRow(row: ApprovalRowData): ApprovalRecord {
     createdAt: toIsoString(row.created_at)!,
     updatedAt: toIsoString(row.updated_at)!,
   };
+  if (row.server_name) record.serverName = row.server_name;
+  if (row.tool_name) record.toolName = row.tool_name;
+  if (row.arguments_json !== undefined) {
+    record.arguments = scrubArgumentsPreview(row.arguments_json);
+  }
+  if (row.trace_id !== undefined) record.traceId = row.trace_id;
+  return record;
 }
 
 export function mapPolicyRuleRow(row: PolicyRuleRowData): StoredPolicyRule {

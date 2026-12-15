@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Check, Plus, Radio, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Clock, Plus, Radio, Trash2, X } from "lucide-react";
 import {
   Button,
   Card,
@@ -51,6 +51,26 @@ export function ApprovalsBreakersTab({
   const [upTransport, setUpTransport] = useState<"streamable-http" | "stdio">("streamable-http");
   const [upTarget, setUpTarget] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  function formatExpiryCountdown(expiresAt?: string | null): { label: string; urgent: boolean } {
+    if (!expiresAt) return { label: "No expiry", urgent: false };
+    const ms = new Date(expiresAt).getTime() - Date.now();
+    if (!Number.isFinite(ms)) return { label: "-", urgent: false };
+    if (ms <= 0) return { label: "Expired", urgent: true };
+    const totalSec = Math.floor(ms / 1000);
+    if (totalSec < 60) return { label: `in ${totalSec}s`, urgent: true };
+    const mins = Math.floor(totalSec / 60);
+    if (mins < 60) return { label: `in ${mins}m`, urgent: mins <= 5 };
+    const hrs = Math.floor(mins / 60);
+    return { label: `in ${hrs}h ${mins % 60}m`, urgent: false };
+  }
+
+  function summarizeArgs(args?: Record<string, unknown>): string {
+    if (!args || Object.keys(args).length === 0) return "{}";
+    const raw = JSON.stringify(args);
+    return raw.length > 72 ? `${raw.slice(0, 72)}...` : raw;
+  }
 
   async function decide(id: string, decision: "APPROVED" | "REJECTED") {
     setBusyId(id);
@@ -146,10 +166,10 @@ export function ApprovalsBreakersTab({
         <TableShell>
           <thead>
             <tr>
-              <Th>Approval ID</Th>
-              <Th>Job ID</Th>
+              <Th>Approval / Job</Th>
+              <Th>Target Tool &amp; Arguments</Th>
               <Th>Policy Rule</Th>
-              <Th>Created</Th>
+              <Th>Expires</Th>
               <Th>Action</Th>
             </tr>
           </thead>
@@ -161,43 +181,107 @@ export function ApprovalsBreakersTab({
             ) : (
               approvals.map((a) => {
                 const t = formatRelativeTime(a.createdAt);
+                const exp = formatExpiryCountdown(a.expiresAt);
+                const targetTool =
+                  a.serverName && a.toolName ? `${a.serverName}__${a.toolName}` : null;
+                const isExpanded = expandedId === a.id;
                 return (
-                  <tr key={a.id} className="hover:bg-[var(--card-hover)]">
-                    <Td>
-                      <CopyableId value={a.id} label="Approval ID" onCopy={onCopy} />
-                    </Td>
-                    <Td>
-                      <CopyableId value={a.jobId} label="Job ID" onCopy={onCopy} />
-                    </Td>
-                    <Td>
-                      <StatusBadge status={a.policyRule} />
-                    </Td>
-                    <Td>
-                      <span title={t.full} className="text-xs text-[var(--muted)]">
-                        {t.rel}
-                      </span>
-                    </Td>
-                    <Td>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          size="sm"
-                          variant="success"
-                          disabled={busyId === a.id}
-                          onClick={() => void decide(a.id, "APPROVED")}
+                  <React.Fragment key={a.id}>
+                    <tr className="hover:bg-[var(--card-hover)]">
+                      <Td>
+                        <div className="space-y-1">
+                          <CopyableId value={a.id} label="Approval ID" onCopy={onCopy} />
+                          <div className="text-[11px] text-[var(--muted)]" title={t.full}>
+                            Created {t.rel}
+                          </div>
+                        </div>
+                      </Td>
+                      <Td>
+                        <div className="space-y-1">
+                          {targetTool ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedId(isExpanded ? null : a.id)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono text-xs font-semibold text-[var(--text)] hover:text-[var(--accent)]"
+                                title="Click to inspect full DLP-scrubbed arguments"
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                                {targetTool}
+                              </button>
+                            </div>
+                          ) : (
+                            <CopyableId value={a.jobId} label="Job ID" onCopy={onCopy} />
+                          )}
+                          <div
+                            className="max-w-[320px] truncate font-mono text-[11px] text-[var(--muted)]"
+                            title={a.arguments ? JSON.stringify(a.arguments) : undefined}
+                          >
+                            {summarizeArgs(a.arguments)}
+                          </div>
+                        </div>
+                      </Td>
+                      <Td>
+                        <StatusBadge status={a.policyRule} />
+                      </Td>
+                      <Td>
+                        <span
+                          title={a.expiresAt || undefined}
+                          className={`inline-flex items-center gap-1 text-xs font-medium ${
+                            exp.urgent ? "text-[var(--warn-text)]" : "text-[var(--muted)]"
+                          }`}
                         >
-                          <Check className="h-3.5 w-3.5" /> Approve
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          disabled={busyId === a.id}
-                          onClick={() => void decide(a.id, "REJECTED")}
-                        >
-                          <X className="h-3.5 w-3.5" /> Reject
-                        </Button>
-                      </div>
-                    </Td>
-                  </tr>
+                          <Clock className="h-3 w-3" />
+                          {exp.label}
+                        </span>
+                      </Td>
+                      <Td>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="success"
+                            disabled={busyId === a.id}
+                            onClick={() => void decide(a.id, "APPROVED")}
+                          >
+                            <Check className="h-3.5 w-3.5" /> Approve
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={busyId === a.id}
+                            onClick={() => void decide(a.id, "REJECTED")}
+                          >
+                            <X className="h-3.5 w-3.5" /> Reject
+                          </Button>
+                        </div>
+                      </Td>
+                    </tr>
+                    {isExpanded && (
+                      <tr className="bg-[var(--surface)]/50">
+                        <Td colSpan={5} className="py-3">
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--muted)]">
+                              <span>
+                                Job: <CopyableId value={a.jobId} label="Job ID" onCopy={onCopy} />
+                              </span>
+                              {a.traceId && (
+                                <span>
+                                  Trace:{" "}
+                                  <CopyableId value={a.traceId} label="Trace ID" onCopy={onCopy} />
+                                </span>
+                              )}
+                              <span>Arguments (DLP-scrubbed):</span>
+                            </div>
+                            <CodeBlock>{JSON.stringify(a.arguments ?? {}, null, 2)}</CodeBlock>
+                          </div>
+                        </Td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 );
               })
             )}
