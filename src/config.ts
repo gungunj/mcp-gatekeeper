@@ -7,6 +7,9 @@ import type { WebhookFormat } from "./outbox/webhook-formatters.js";
 
 export type StorageMode = "mysql" | "sqlite";
 
+export const DEV_DEFAULT_JWT_SECRET = "mcp-gatekeeper-dev-secret-change-in-prod-32b";
+export const DEV_DEFAULT_TOKEN_ISSUE_API_KEY = "dev-bootstrap-key-change-me";
+
 export interface AppConfig {
   port: number;
   host: string;
@@ -33,6 +36,8 @@ export interface AppConfig {
     keepAliveMs: number;
     /** Upper bound for the `gatekeeper_job_wait` tool. */
     maxWaitMs: number;
+    /** Allow registering private RFC1918 upstream HTTP URLs (metadata IPs are always blocked). */
+    allowPrivateUpstreamUrls: boolean;
   };
   auth: {
     jwtSecret: string;
@@ -120,6 +125,25 @@ export function loadConfig(): AppConfig {
     throw new Error(`Invalid STORAGE_MODE: ${rawStorageMode} (expected "mysql" or "sqlite")`);
   }
 
+  const jwtSecret = process.env.JWT_SECRET || DEV_DEFAULT_JWT_SECRET;
+  const tokenIssueApiKey =
+    process.env.AUTH_TOKEN_ISSUE_API_KEY || DEV_DEFAULT_TOKEN_ISSUE_API_KEY;
+  const isProduction = process.env.NODE_ENV?.trim().toLowerCase() === "production";
+  const allowInsecureDefaults = parseBoolEnv("ALLOW_INSECURE_DEFAULTS", false);
+
+  if (isProduction && !allowInsecureDefaults) {
+    if (jwtSecret === DEV_DEFAULT_JWT_SECRET || jwtSecret.length < 32) {
+      throw new Error(
+        "Refusing to start in production with default or weak JWT_SECRET (must be >= 32 characters; set ALLOW_INSECURE_DEFAULTS=true to override)",
+      );
+    }
+    if (tokenIssueApiKey === DEV_DEFAULT_TOKEN_ISSUE_API_KEY || tokenIssueApiKey.length < 16) {
+      throw new Error(
+        "Refusing to start in production with default or weak AUTH_TOKEN_ISSUE_API_KEY (must be >= 16 characters; set ALLOW_INSECURE_DEFAULTS=true to override)",
+      );
+    }
+  }
+
   return {
     port: parseIntEnv("PORT", 3000),
     host: process.env.HOST || "127.0.0.1",
@@ -144,14 +168,14 @@ export function loadConfig(): AppConfig {
       waitPollIntervalMs: parseIntEnv("MCP_WAIT_POLL_MS", 100),
       keepAliveMs: parseIntEnv("MCP_SSE_KEEPALIVE_MS", 15_000),
       maxWaitMs: parseIntEnv("MCP_MAX_WAIT_MS", 30_000),
+      allowPrivateUpstreamUrls: parseBoolEnv("ALLOW_PRIVATE_UPSTREAM_URLS", false),
     },
     auth: {
-      jwtSecret: process.env.JWT_SECRET || "mcp-gatekeeper-dev-secret-change-in-prod-32b",
+      jwtSecret,
       jwtIssuer: process.env.JWT_ISSUER || "mcp-gatekeeper",
       accessTokenTtlSec: parseIntEnv("JWT_ACCESS_TTL_SEC", 900),
       refreshTokenTtlSec: parseIntEnv("JWT_REFRESH_TTL_SEC", 604_800),
-      tokenIssueApiKey:
-        process.env.AUTH_TOKEN_ISSUE_API_KEY || "dev-bootstrap-key-change-me",
+      tokenIssueApiKey,
     },
     webhook: {
       approvalUrl: process.env.APPROVAL_WEBHOOK_URL?.trim() || null,

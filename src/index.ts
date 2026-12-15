@@ -13,6 +13,7 @@ import {
   InMemoryTokenRevocationStore,
 } from "./lite/memory-adapters.js";
 import { SqliteJobRepository } from "./lite/sqlite-repository.js";
+import { toRegistryUpstreamConfig } from "./mcp/upstream-config.js";
 import {
   UpstreamMcpRegistry,
   createBuiltinReadonlyServerConfig,
@@ -42,6 +43,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   const upstreamRegistry = new UpstreamMcpRegistry([
     createBuiltinReadonlyServerConfig(),
     ...extraUpstreams,
+    ...config.mcp.upstreamServers.map(toRegistryUpstreamConfig),
   ]);
   const policyEngine = new ToolPolicyEngine();
   const artifactStore = new LocalFileArtifactStore(config.artifact.dir);
@@ -154,6 +156,13 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     prometheusMetrics,
     genAiTracer,
     flightRecorderStore,
+    mcpTiming: {
+      defaultWaitMs: config.mcp.shortWaitMs,
+      maxWaitMs: config.mcp.maxWaitMs,
+      pollIntervalMs: config.mcp.waitPollIntervalMs,
+      defaultProgressIntervalMs: config.mcp.keepAliveMs,
+    },
+    allowPrivateUpstreamUrls: config.mcp.allowPrivateUpstreamUrls,
   });
 
   let shuttingDown = false;

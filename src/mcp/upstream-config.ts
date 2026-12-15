@@ -1,3 +1,5 @@
+import type { UpstreamServerConfig as RegistryUpstreamServerConfig } from "./upstream.js";
+
 /**
  * Configuration parsing and read-only policy for upstream MCP servers (M2-2).
  *
@@ -253,4 +255,28 @@ export function buildGatewayToolName(serverName: string, toolName: string): stri
     .replace(/[^a-zA-Z0-9_-]/g, "_")
     .slice(0, 64);
   return sanitized.length > 0 ? sanitized : "tool";
+}
+
+/**
+ * Adapt a parsed `MCP_UPSTREAM_SERVERS` entry into the flat shape consumed by `UpstreamMcpRegistry`.
+ */
+export function toRegistryUpstreamConfig(
+  server: UpstreamServerConfig,
+): RegistryUpstreamServerConfig {
+  if (server.transport.type === "stdio") {
+    return {
+      name: server.name,
+      transport: "stdio",
+      command: server.transport.command,
+      args: server.transport.args,
+      env: server.transport.env,
+      cwd: server.transport.cwd,
+    };
+  }
+  return {
+    name: server.name,
+    transport: "streamable-http",
+    url: server.transport.url,
+    headers: server.transport.headers,
+  };
 }

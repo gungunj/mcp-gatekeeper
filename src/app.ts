@@ -32,6 +32,13 @@ export interface HealthDependencies {
   pingRedis: () => Promise<DependencyCheckResult>;
 }
 
+export interface McpTimingConfig {
+  defaultWaitMs?: number;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
+  defaultProgressIntervalMs?: number;
+}
+
 export interface AppDependencies extends HealthDependencies {
   authService?: JwtAuthService;
   jobRepository?: JobRepository;
@@ -44,6 +51,8 @@ export interface AppDependencies extends HealthDependencies {
   prometheusMetrics?: PrometheusMetricsCollector;
   genAiTracer?: GenAiTracer;
   flightRecorderStore?: FlightRecorderStore;
+  mcpTiming?: McpTimingConfig;
+  allowPrivateUpstreamUrls?: boolean;
 }
 
 /**
@@ -117,8 +126,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       policyEngine: deps.policyEngine,
       rateLimiter: deps.rateLimiter,
       artifactStore: deps.artifactStore,
+      ...deps.mcpTiming,
     });
-    registerUpstreamRoutes(app, deps.upstreamRegistry, deps.authService, deps.jobRepository);
+    registerUpstreamRoutes(app, deps.upstreamRegistry, deps.authService, deps.jobRepository, {
+      allowPrivateUrls: deps.allowPrivateUpstreamUrls,
+    });
   }
 
   if (deps.artifactStore) {

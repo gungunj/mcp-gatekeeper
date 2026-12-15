@@ -168,6 +168,7 @@ async function waitForJobWithProgress(params: {
   tenantId: string;
   jobId: string;
   waitMs: number;
+  pollIntervalMs: number;
   progressIntervalMs: number;
   isClosed: () => boolean;
   onProgress?: (job: JobRecord, elapsedMs: number) => void;
@@ -196,7 +197,7 @@ async function waitForJobWithProgress(params: {
       params.onProgress(latest, now - startedAt);
     }
 
-    await delay(Math.min(POLL_STEP_MS, Math.max(1, deadline - Date.now())));
+    await delay(Math.min(params.pollIntervalMs, Math.max(1, deadline - Date.now())));
   }
 
   return latest;
@@ -211,6 +212,8 @@ export interface McpProxyRouteDeps {
   rateLimiter?: RateLimiter;
   artifactStore?: ArtifactStore;
   defaultWaitMs?: number;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
   defaultProgressIntervalMs?: number;
 }
 
@@ -220,8 +223,11 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
     ? [requireAuth, createTenantRateLimitPreHandler(deps.rateLimiter)]
     : [requireAuth];
   const policyEngine = deps.policyEngine ?? new ToolPolicyEngine();
-  const defaultWaitMs = deps.defaultWaitMs ?? DEFAULT_WAIT_MS;
+  const maxWaitMs = deps.maxWaitMs ?? MAX_WAIT_MS;
+  const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DEFAULT_WAIT_MS);
+  const pollIntervalMs = Math.max(10, deps.pollIntervalMs ?? POLL_STEP_MS);
   const defaultProgressMs = deps.defaultProgressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
+  const maxProgressMs = Math.max(10_000, defaultProgressMs);
 
   app.post("/mcp", { preHandler: mcpPreHandlers }, async (request, reply) => {
     if (!isPlainObject(request.body) || request.body.jsonrpc !== "2.0") {
@@ -252,7 +258,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
           },
           serverInfo: {
             name: "mcp-gatekeeper",
-            version: "0.1.0",
+            version: "0.3.0",
           },
         }),
       );
@@ -391,13 +397,13 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         readHeader(request, "x-mcp-wait-ms") ?? meta.waitMs,
         defaultWaitMs,
         0,
-        MAX_WAIT_MS,
+        maxWaitMs,
       );
       const progressIntervalMs = parseBoundedMs(
         readHeader(request, "x-mcp-progress-interval-ms") ?? meta.progressIntervalMs,
         defaultProgressMs,
         20,
-        10_000,
+        maxProgressMs,
       );
 
       // Deep argument inspection: blocks SSRF/RCE immediately or escalates destructive SQL to approval
@@ -472,7 +478,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
             details: {
               serverName: parsedTarget.serverName,
               toolName: parsedTarget.toolName,
-              policyRule: policy.policyRule,
+              policyRule: effectivePolicyRule,
               approvalId,
             },
           });
@@ -500,6 +506,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
                 tenantId,
                 jobId: job.id,
                 waitMs: effectiveWaitMs,
+                pollIntervalMs,
                 progressIntervalMs,
                 isClosed: () => false,
               })
@@ -546,6 +553,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
                 tenantId,
                 jobId: job.id,
                 waitMs: effectiveWaitMs,
+                pollIntervalMs,
                 progressIntervalMs,
                 isClosed: () => closed,
                 onProgress: (progressJob, elapsedMs) => {
@@ -604,13 +612,13 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
         readHeader(request, "x-mcp-wait-ms"),
         defaultWaitMs,
         0,
-        MAX_WAIT_MS,
+        maxWaitMs,
       );
       const progressIntervalMs = parseBoundedMs(
         readHeader(request, "x-mcp-progress-interval-ms"),
         defaultProgressMs,
         20,
-        10_000,
+        maxProgressMs,
       );
       const lastEventId = Number.parseInt(readHeader(request, "last-event-id") ?? "0", 10);
       let seq = Number.isFinite(lastEventId) && lastEventId > 0 ? lastEventId + 1 : 1;
@@ -651,6 +659,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpProxyRouteDeps)
           tenantId,
           jobId,
           waitMs,
+          pollIntervalMs,
           progressIntervalMs,
           isClosed: () => closed,
           onProgress: (progressJob, elapsedMs) => {
