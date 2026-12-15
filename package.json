@@ -1,8 +1,11 @@
 {
   "name": "mcp-gatekeeper",
-  "version": "0.3.0",
-  "description": "MCP tool call proxy and security gateway — record, replay, approve high-risk calls, and automatically compress oversized outputs.",
+  "version": "0.4.0",
+  "description": "Cut MCP tool schema tokens by up to 95%, audit leaked secrets in 10 seconds, and record/replay every MCP call — in one npx command.",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "bin": {
     "mcp-gatekeeper": "./dist/cli.js"
   },
@@ -34,6 +37,8 @@
     "dev": "tsx watch src/index.ts",
     "start:lite": "STORAGE_MODE=sqlite tsx src/index.ts",
     "build": "tsc",
+    "build:all": "tsc && pnpm --dir web build && node -e \"const fs=require('node:fs'); fs.rmSync('dist/public',{recursive:true,force:true}); fs.cpSync('web/out','dist/public',{recursive:true});\"",
+    "prepack": "pnpm run build:all",
     "start": "node dist/index.js",
     "db:migrate": "tsx src/db/migrate.ts",
     "demo": "bash scripts/demo.sh",

@@ -39,11 +39,26 @@ export const GATEKEEPER_SERVER_KEY = "mcp-gatekeeper";
 
 export function getCandidateMcpConfigPaths(cwd = process.cwd()): string[] {
   const home = os.homedir();
+  const platform = process.platform;
+  const claudeDesktopPath =
+    platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+      : platform === "win32"
+        ? path.join(
+            process.env.APPDATA || path.join(home, "AppData", "Roaming"),
+            "Claude",
+            "claude_desktop_config.json",
+          )
+        : path.join(home, ".config", "Claude", "claude_desktop_config.json");
+
   return [
     path.join(cwd, ".mcp.json"),
     path.join(cwd, ".cursor", "mcp.json"),
+    path.join(cwd, ".vscode", "mcp.json"),
     path.join(home, ".cursor", "mcp.json"),
     path.join(home, ".claude.json"),
+    claudeDesktopPath,
+    path.join(home, ".codeium", "windsurf", "mcp_config.json"),
   ];
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { formatDoctorReport, runDoctor } from "./cli/doctor.js";
+import { fixDoctorConfig, formatDoctorReport, runDoctor } from "./cli/doctor.js";
 import { runInit } from "./cli/init.js";
 import { startGateway } from "./index.js";
 import { exportRecording } from "./recorder/export.js";
@@ -31,8 +31,8 @@ function printHelp(): void {
   console.log(
     `MCP-Gatekeeper — MCP Flight Recorder & Runtime Firewall\n\n` +
       `Usage:\n` +
-      `  mcp-gatekeeper doctor [--config <path>] [--live]  Audit mcp.json security & Context Token Tax\n` +
-      `  mcp-gatekeeper wrap [opts] -- <cmd> [args]        Wrap any stdio MCP server & record every call\n` +
+      `  mcp-gatekeeper doctor [--live] [--fix] [--dry-run] Audit mcp.json security & Context Token Tax\n` +
+      `  mcp-gatekeeper wrap [opts] -- <cmd> [args]         Wrap any stdio MCP server & record every call\n` +
       `  mcp-gatekeeper top [--db <path>]                  Live terminal monitor (htop for MCP)\n` +
       `  mcp-gatekeeper logs [opts]                        List recorded MCP calls from Flight Recorder\n` +
       `  mcp-gatekeeper replay <id> [--args '{}']          Replay a recorded call (optionally editing args)\n` +
@@ -55,77 +55,41 @@ async function main(): Promise<void> {
   const subcommand = args[0];
 
   if (!subcommand || args.includes("--help") || args.includes("-h")) {
-    if (subcommand === "doctor") {
-    const report = await runDoctor({
-      configPath: readFlagValue(args, "--config"),
-      live: args.includes("--live"),
-    });
-    if (args.includes("--json")) {
-      console.log(JSON.stringify(report, null, 2));
-    } else {
-      console.log(formatDoctorReport(report));
-    }
-    return;
-  }
-
-  if (subcommand === "top") {
-    const dbPath =
-      readFlagValue(args, "--db") || process.env.FLIGHT_DB_PATH || DEFAULT_FLIGHT_DB_PATH;
-    const intervalMs = Math.max(300, readIntFlag(args, "--interval") ?? 1000);
-    const store = new FlightRecorderStore(dbPath);
-    const render = () => {
-      const stats = store.getStats();
-      const recent = store.list({ limit: 12 });
-      process.stdout.write("\x1Bc");
-      console.log(
-        `MCP-Gatekeeper TOP (${dbPath})  ·  Press Ctrl+C to exit\n` +
-          `Calls: ${stats.totalCalls} | Errors: ${stats.errorCount} | Blocked: ${stats.blockedCount} | ` +
-          `Avg: ${stats.avgDurationMs}ms | Est Tokens: ~${stats.totalEstTokens} (Saved ~${stats.estSavedTokens}) | DLP: ${stats.totalDlpRedactions}\n`,
-      );
-      if (recent.length === 0) {
-        console.log("Waiting for MCP traffic... Wrap a server with: mcp-gatekeeper wrap -- <cmd>");
-        return;
-      }
-      console.log("ID        STATUS         LATENCY   TOKENS   SERVER__TOOL");
-      console.log("-".repeat(76));
-      for (const r of recent) {
-        console.log(
-          `${r.id.slice(0, 8)}  ${r.status.padEnd(13)}  ${String(r.durationMs + "ms").padStart(7)}  ` +
-            `~${String(r.estTokens).padStart(6)}   ${r.serverName}__${r.toolName}` +
-            (r.loopWarning ? " [LOOP]" : ""),
-        );
-      }
-    };
-    render();
-    const timer = setInterval(render, intervalMs);
-    await new Promise<void>((resolve) => {
-      const stop = () => {
-        clearInterval(timer);
-        store.close();
-        resolve();
-      };
-      process.on("SIGINT", stop);
-      process.on("SIGTERM", stop);
-    });
-    return;
-  }
-
-  if (subcommand === "wrap") {
+    if (subcommand === "wrap") {
       // Allow child command's own --help after `--`
       const sep = args.indexOf("--");
       if (sep === -1 || args.indexOf("--help") < sep) {
         printHelp();
         return;
       }
-    } else if (args.includes("--help") || args.includes("-h")) {
+    } else if (!subcommand || args.includes("--help") || args.includes("-h")) {
       printHelp();
       return;
     }
   }
 
   if (subcommand === "doctor") {
+    const configPath = readFlagValue(args, "--config");
+    if (args.includes("--fix")) {
+      const fixRes = await fixDoctorConfig({
+        configPath,
+        dryRun: args.includes("--dry-run"),
+        useGlobalBinary: args.includes("--global"),
+      });
+      console.log(
+        `\nMCP-Gatekeeper Doctor Fix (${fixRes.dryRun ? "DRY RUN" : "APPLIED"})\n` +
+          `  Config  : ${fixRes.configPath}\n` +
+          `  Wrapped : ${fixRes.wrappedServers.length} (${fixRes.wrappedServers.join(", ") || "none"})\n` +
+          `  Skipped : ${fixRes.skippedServers.length} (${fixRes.skippedServers.join(", ") || "none"})\n` +
+          (fixRes.backupPath
+            ? `  Backup  : ${fixRes.backupPath}\n  Restore : cp "${fixRes.backupPath}" "${fixRes.configPath}"\n`
+            : ""),
+      );
+      return;
+    }
+
     const report = await runDoctor({
-      configPath: readFlagValue(args, "--config"),
+      configPath,
       live: args.includes("--live"),
     });
     if (args.includes("--json")) {

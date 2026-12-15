@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, copyFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   UpstreamMcpRegistry,
@@ -40,8 +40,28 @@ export interface DoctorReport {
   estTokensPerTurn: number;
   compactTokensPerTurn: number;
   estTokenSavingsPct: number;
+  /** Estimated monthly input token cost for schemas alone (assumes 4,500 turns/mo @ $3/1M tokens). */
+  estMonthlyCostUsd: number;
+  estMonthlySavingsUsd: number;
   servers: DoctorServerAudit[];
   findings: DoctorFinding[];
+}
+
+export interface DoctorFixOptions {
+  configPath?: string;
+  dryRun?: boolean;
+  /** Wrapper executable command (defaults to `npx` with `-y mcp-gatekeeper`). */
+  useGlobalBinary?: boolean;
+  guard?: boolean;
+  compact?: boolean;
+}
+
+export interface DoctorFixResult {
+  configPath: string;
+  backupPath: string | null;
+  wrappedServers: string[];
+  skippedServers: string[];
+  dryRun: boolean;
 }
 
 export interface DoctorOptions {
@@ -62,7 +82,39 @@ interface RawMcpServerEntry {
 const COMPACT_META_TOOL_TOKENS = 380;
 const ESTIMATED_TOOLS_PER_SERVER = 12;
 const ESTIMATED_TOKENS_PER_TOOL = 220;
+const ASSUMED_TURNS_PER_MONTH = 4_500; // ~150 turns/day for an active AI IDE developer
+const INPUT_COST_USD_PER_MILLION_TOKENS = 3.0; // Claude Sonnet-tier input token price
 const SECRET_KEY_PATTERN = /(key|token|secret|password|passwd|auth|credential)/i;
+
+interface ParsedMcpConfig {
+  root: Record<string, unknown>;
+  serversKey: "mcpServers" | "servers";
+  servers: Record<string, RawMcpServerEntry>;
+}
+
+function parseMcpConfigDocument(rawContent: string): ParsedMcpConfig {
+  const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+  if (parsed.mcpServers && typeof parsed.mcpServers === "object" && !Array.isArray(parsed.mcpServers)) {
+    return {
+      root: parsed,
+      serversKey: "mcpServers",
+      servers: parsed.mcpServers as Record<string, RawMcpServerEntry>,
+    };
+  }
+  if (parsed.servers && typeof parsed.servers === "object" && !Array.isArray(parsed.servers)) {
+    return {
+      root: parsed,
+      serversKey: "servers",
+      servers: parsed.servers as Record<string, RawMcpServerEntry>,
+    };
+  }
+  return { root: parsed, serversKey: "mcpServers", servers: {} };
+}
+
+function estimateMonthlyUsd(tokensPerTurn: number): number {
+  const monthlyTokens = tokensPerTurn * ASSUMED_TURNS_PER_MONTH;
+  return Number(((monthlyTokens / 1_000_000) * INPUT_COST_USD_PER_MILLION_TOKENS).toFixed(2));
+}
 
 async function fileExists(p: string): Promise<boolean> {
   try {
@@ -150,8 +202,7 @@ function computeGrade(score: number): DoctorReport["grade"] {
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const configPath = await resolveConfigPath(options.configPath);
   const rawContent = await readFile(configPath, "utf8");
-  const parsed = JSON.parse(rawContent) as { mcpServers?: Record<string, RawMcpServerEntry> };
-  const mcpServers = parsed.mcpServers ?? {};
+  const { servers: mcpServers } = parseMcpConfigDocument(rawContent);
 
   const findings: DoctorFinding[] = [];
   const servers: DoctorServerAudit[] = [];
@@ -329,6 +380,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   }
 
   const clampedScore = Math.max(0, Math.min(100, score));
+  const estMonthlyCostUsd = estimateMonthlyUsd(estTokensPerTurn);
+  const estMonthlySavingsUsd =
+    estTokensPerTurn > compactTokensPerTurn
+      ? Number(Math.max(0, estMonthlyCostUsd - estimateMonthlyUsd(compactTokensPerTurn)).toFixed(2))
+      : 0;
+
   return {
     configPath,
     score: clampedScore,
@@ -340,8 +397,88 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     estTokensPerTurn,
     compactTokensPerTurn,
     estTokenSavingsPct,
+    estMonthlyCostUsd,
+    estMonthlySavingsUsd,
     servers,
     findings,
+  };
+}
+
+/**
+ * Safely wrap all unguarded stdio MCP servers in an editor config with
+ * `mcp-gatekeeper wrap --compact --guard`, creating a timestamped backup first.
+ */
+export async function fixDoctorConfig(options: DoctorFixOptions = {}): Promise<DoctorFixResult> {
+  const configPath = await resolveConfigPath(options.configPath);
+  const dryRun = Boolean(options.dryRun);
+  const enableCompact = options.compact ?? true;
+  const enableGuard = options.guard ?? true;
+  const useGlobalBinary = Boolean(options.useGlobalBinary);
+
+  const rawContent = await readFile(configPath, "utf8");
+  const doc = parseMcpConfigDocument(rawContent);
+  const wrappedServers: string[] = [];
+  const skippedServers: string[] = [];
+  const nextServers: Record<string, RawMcpServerEntry> = {};
+
+  for (const [name, entry] of Object.entries(doc.servers)) {
+    if (!entry || typeof entry !== "object") {
+      nextServers[name] = entry;
+      skippedServers.push(name);
+      continue;
+    }
+
+    if (isWrappedByGatekeeper(name, entry) || typeof entry.command !== "string" || !entry.command.trim()) {
+      nextServers[name] = entry;
+      skippedServers.push(name);
+      continue;
+    }
+
+    const origCmd = entry.command.trim();
+    const origArgs = Array.isArray(entry.args)
+      ? entry.args.filter((a): a is string => typeof a === "string")
+      : [];
+
+    const wrapFlags = ["wrap", "--name", name];
+    if (enableCompact) wrapFlags.push("--compact");
+    if (enableGuard) wrapFlags.push("--guard");
+
+    const nextEntry: RawMcpServerEntry = {
+      ...entry,
+      command: useGlobalBinary ? "mcp-gatekeeper" : "npx",
+      args: useGlobalBinary
+        ? [...wrapFlags, "--", origCmd, ...origArgs]
+        : ["-y", "mcp-gatekeeper", ...wrapFlags, "--", origCmd, ...origArgs],
+    };
+    nextServers[name] = nextEntry;
+    wrappedServers.push(name);
+  }
+
+  if (dryRun || wrappedServers.length === 0) {
+    return {
+      configPath,
+      backupPath: null,
+      wrappedServers,
+      skippedServers,
+      dryRun,
+    };
+  }
+
+  const backupPath = `${configPath}.bak.${Date.now()}`;
+  await copyFile(configPath, backupPath);
+
+  const updatedDoc = {
+    ...doc.root,
+    [doc.serversKey]: nextServers,
+  };
+  await writeFile(configPath, `${JSON.stringify(updatedDoc, null, 2)}\n`, "utf8");
+
+  return {
+    configPath,
+    backupPath,
+    wrappedServers,
+    skippedServers,
+    dryRun: false,
   };
 }
 
@@ -349,7 +486,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
  * Render a screenshot-friendly terminal Grade Card for `mcp-gatekeeper doctor`.
  */
 export function formatDoctorReport(report: DoctorReport): string {
-  const bar = "=".repeat(64);
+  const bar = "=".repeat(68);
   const lines: string[] = [
     bar,
     `  MCP-Gatekeeper Doctor   |   Grade: ${report.grade} (${report.score}/100)`,
@@ -360,6 +497,10 @@ export function formatDoctorReport(report: DoctorReport): string {
     `  Context Tax  : ~${report.estTokensPerTurn.toLocaleString()} tokens/turn` +
       (report.estTokenSavingsPct > 0
         ? ` -> ~${report.compactTokensPerTurn} with --compact (-${report.estTokenSavingsPct}%)`
+        : ""),
+    `  Est. Spend   : ~$${report.estMonthlyCostUsd.toFixed(2)}/mo on tool schemas` +
+      (report.estMonthlySavingsUsd > 0
+        ? ` (save ~$${report.estMonthlySavingsUsd.toFixed(2)}/mo with --compact)`
         : ""),
     "",
   ];
@@ -376,9 +517,9 @@ export function formatDoctorReport(report: DoctorReport): string {
 
   lines.push(
     "",
-    "  Quick Fix:",
-    "    mcp-gatekeeper wrap --compact --guard -- <your-mcp-command>",
-    "    mcp-gatekeeper init --config " + report.configPath,
+    "  One-Command Fix (auto-backs up your config first):",
+    "    npx mcp-gatekeeper doctor --fix --dry-run",
+    "    npx mcp-gatekeeper doctor --fix",
     bar,
   );
   return lines.join("\n");

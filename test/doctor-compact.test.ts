@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { formatDoctorReport, runDoctor } from "../src/cli/doctor.js";
+import { fixDoctorConfig, formatDoctorReport, runDoctor } from "../src/cli/doctor.js";
 import { createBuiltinReadonlyServerConfig } from "../src/mcp/upstream.js";
 import { FlightRecorderStore } from "../src/recorder/store.js";
 import { StdioFlightProxy } from "../src/recorder/wrap.js";
@@ -207,4 +207,80 @@ test("StdioFlightProxy --compact collapses tools/list into 2 Meta-Tools, discove
   assert.equal(recordings.length, 1);
   assert.equal(recordings[0]!.toolName, "echo_delayed");
   assert.equal(recordings[0]!.status, "OK");
+});
+
+test("fixDoctorConfig wraps unguarded stdio servers with --compact --guard, backs up config, and is idempotent", async (t) => {
+  const cfgPath = path.join(os.tmpdir(), `mcp-doctor-fix-${randomUUID().slice(0, 8)}.json`);
+  const backupPaths: string[] = [];
+  t.after(() => {
+    rmSync(cfgPath, { force: true });
+    for (const bp of backupPaths) rmSync(bp, { force: true });
+  });
+
+  // Also test VS Code's `servers` top-level key format
+  writeFileSync(
+    cfgPath,
+    JSON.stringify(
+      {
+        servers: {
+          fs: {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            env: { LOG_LEVEL: "info" },
+          },
+          remote: {
+            url: "https://mcp.example.com/rpc",
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  // 1. Report estimates monthly spend and savings
+  const before = await runDoctor({ configPath: cfgPath });
+  assert.equal(before.serverCount, 2);
+  assert.ok(before.estMonthlyCostUsd > 0);
+  assert.ok(before.estMonthlySavingsUsd > 0);
+  assert.match(formatDoctorReport(before), /Est\. Spend/);
+
+  // 2. Dry run does not mutate config
+  const dry = await fixDoctorConfig({ configPath: cfgPath, dryRun: true });
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.backupPath, null);
+  assert.deepEqual(dry.wrappedServers, ["fs"]);
+  assert.deepEqual(dry.skippedServers, ["remote"]);
+
+  // 3. Apply fix wraps stdio server, preserves env, creates backup
+  const applied = await fixDoctorConfig({ configPath: cfgPath });
+  assert.equal(applied.dryRun, false);
+  assert.ok(applied.backupPath);
+  backupPaths.push(applied.backupPath);
+  assert.deepEqual(applied.wrappedServers, ["fs"]);
+
+  const updated = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+    servers: { fs: { command: string; args: string[]; env?: Record<string, string> } };
+  };
+  assert.equal(updated.servers.fs.command, "npx");
+  assert.deepEqual(updated.servers.fs.args, [
+    "-y",
+    "mcp-gatekeeper",
+    "wrap",
+    "--name",
+    "fs",
+    "--compact",
+    "--guard",
+    "--",
+    "npx",
+    "-y",
+    "@modelcontextprotocol/server-filesystem",
+    "/tmp",
+  ]);
+  assert.deepEqual(updated.servers.fs.env, { LOG_LEVEL: "info" });
+
+  // 4. Running again is idempotent (already wrapped)
+  const second = await fixDoctorConfig({ configPath: cfgPath });
+  assert.deepEqual(second.wrappedServers, []);
+  assert.equal(second.backupPath, null);
 });
