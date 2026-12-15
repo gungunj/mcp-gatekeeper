@@ -4,6 +4,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DependencyCheckResult } from "../db/mysql.js";
 import { computeJobRequestHash } from "../jobs/hash.js";
+import type {
+  OutboxEventRecord,
+  OutboxStatus,
+  OutboxStore,
+} from "../outbox/dispatcher.js";
 import {
   ApprovalAlreadyDecidedError,
   ApprovalNotFoundError,
@@ -980,5 +985,132 @@ export class SqliteJobRepository implements JobRepository {
             )
             .get(now)
     ) as SqliteJobRow | undefined;
+  }
+
+  /**
+   * Expose an `OutboxStore` adapter backed by this SQLite database so Lite Mode
+   * can reliably dispatch Slack / Feishu / DingTalk / generic approval webhooks.
+   */
+  asOutboxStore(): OutboxStore {
+    interface SqliteOutboxRow {
+      id: string;
+      tenant_id: string;
+      event_type: string;
+      aggregate_id: string;
+      payload_json: string;
+      status: OutboxStatus;
+      attempt_count: number;
+      max_attempts: number;
+      last_error: string | null;
+    }
+
+    return {
+      claimNextEvent: async ({ tenantId, claimLeaseMs }): Promise<OutboxEventRecord | null> => {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          const nowIso = new Date().toISOString();
+          const row = (
+            tenantId
+              ? this.db
+                  .prepare(
+                    `SELECT id, tenant_id, event_type, aggregate_id, payload_json,
+                            status, attempt_count, max_attempts, last_error
+                     FROM outbox_events
+                     WHERE status = 'PENDING' AND next_attempt_at <= ? AND tenant_id = ?
+                     ORDER BY next_attempt_at ASC, id ASC
+                     LIMIT 1`,
+                  )
+                  .get(nowIso, tenantId)
+              : this.db
+                  .prepare(
+                    `SELECT id, tenant_id, event_type, aggregate_id, payload_json,
+                            status, attempt_count, max_attempts, last_error
+                     FROM outbox_events
+                     WHERE status = 'PENDING' AND next_attempt_at <= ?
+                     ORDER BY next_attempt_at ASC, id ASC
+                     LIMIT 1`,
+                  )
+                  .get(nowIso)
+          ) as SqliteOutboxRow | undefined;
+
+          if (!row) {
+            this.db.exec("COMMIT");
+            return null;
+          }
+
+          const leaseUntil = new Date(Date.now() + Math.max(1_000, claimLeaseMs)).toISOString();
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET attempt_count = attempt_count + 1,
+                   next_attempt_at = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(leaseUntil, nowIso, row.id);
+
+          this.db.exec("COMMIT");
+
+          let payload: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(row.payload_json) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              payload = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // keep empty payload
+          }
+
+          return {
+            id: row.id,
+            tenantId: row.tenant_id,
+            eventType: row.event_type,
+            aggregateId: row.aggregate_id,
+            payload,
+            status: row.status,
+            attemptCount: Number(row.attempt_count) + 1,
+            maxAttempts: Number(row.max_attempts),
+            lastError: row.last_error,
+          };
+        } catch (err) {
+          this.db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+
+      markDelivered: async (eventId: string) => {
+        const nowIso = new Date().toISOString();
+        this.db
+          .prepare(
+            `UPDATE outbox_events
+             SET status = 'DELIVERED', delivered_at = ?, last_error = NULL, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nowIso, nowIso, eventId);
+      },
+
+      markRetry: async (eventId: string, delayMs: number, errorMessage: string) => {
+        const nowIso = new Date().toISOString();
+        const nextIso = new Date(Date.now() + Math.max(0, Math.round(delayMs))).toISOString();
+        this.db
+          .prepare(
+            `UPDATE outbox_events
+             SET status = 'PENDING', next_attempt_at = ?, last_error = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nextIso, errorMessage, nowIso, eventId);
+      },
+
+      markFailed: async (eventId: string, errorMessage: string) => {
+        const nowIso = new Date().toISOString();
+        this.db
+          .prepare(
+            `UPDATE outbox_events
+             SET status = 'FAILED', last_error = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(errorMessage, nowIso, eventId);
+      },
+    };
   }
 }

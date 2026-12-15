@@ -28,6 +28,16 @@ interface OutboxRow extends mysql.RowDataPacket {
   last_error: string | null;
 }
 
+export interface OutboxStore {
+  claimNextEvent(options: {
+    tenantId?: string;
+    claimLeaseMs: number;
+  }): Promise<OutboxEventRecord | null>;
+  markDelivered(eventId: string): Promise<void>;
+  markRetry(eventId: string, delayMs: number, errorMessage: string): Promise<void>;
+  markFailed(eventId: string, errorMessage: string): Promise<void>;
+}
+
 export type OutboxDeliverFn = (
   event: OutboxEventRecord,
   headers: Record<string, string>,
@@ -35,7 +45,10 @@ export type OutboxDeliverFn = (
 ) => Promise<void>;
 
 export interface OutboxDispatcherOptions {
-  pool: mysql.Pool;
+  /** MySQL connection pool (used when `store` is not provided). */
+  pool?: mysql.Pool;
+  /** Custom outbox persistence backend (e.g. SQLite Lite Mode). */
+  store?: OutboxStore;
   webhookUrl?: string | null;
   webhookFormat?: WebhookFormat;
   signingSecret?: string | null;
@@ -74,12 +87,92 @@ export function computeWebhookSignature(secret: string, rawBody: string): string
   return `sha256=${digest}`;
 }
 
+export function createMysqlOutboxStore(pool: mysql.Pool): OutboxStore {
+  return {
+    async claimNextEvent({ tenantId, claimLeaseMs }) {
+      const claimLeaseMicros = Math.round(claimLeaseMs) * 1000;
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const tenantClause = tenantId ? "AND tenant_id = ?" : "";
+        const params = tenantId ? [tenantId] : [];
+
+        const [rows] = await conn.query<OutboxRow[]>(
+          `SELECT * FROM outbox_events
+           WHERE status = 'PENDING' AND next_attempt_at <= NOW(3) ${tenantClause}
+           ORDER BY next_attempt_at ASC, id ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          params,
+        );
+        const row = rows[0];
+        if (!row) {
+          await conn.commit();
+          return null;
+        }
+
+        await conn.execute(
+          `UPDATE outbox_events
+           SET attempt_count = attempt_count + 1,
+               next_attempt_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND)
+           WHERE id = ?`,
+          [claimLeaseMicros, row.id],
+        );
+
+        const [updated] = await conn.query<OutboxRow[]>(
+          `SELECT * FROM outbox_events WHERE id = ? LIMIT 1`,
+          [row.id],
+        );
+        await conn.commit();
+
+        return updated[0] ? mapOutboxRow(updated[0]) : null;
+      } catch (err) {
+        await conn.rollback().catch(() => {});
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+
+    async markDelivered(eventId: string) {
+      await pool.execute(
+        `UPDATE outbox_events
+         SET status = 'DELIVERED', delivered_at = NOW(3), last_error = NULL
+         WHERE id = ?`,
+        [eventId],
+      );
+    },
+
+    async markRetry(eventId: string, delayMs: number, errorMessage: string) {
+      await pool.execute(
+        `UPDATE outbox_events
+         SET status = 'PENDING',
+             next_attempt_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),
+             last_error = ?
+         WHERE id = ?`,
+        [Math.round(delayMs) * 1000, errorMessage, eventId],
+      );
+    },
+
+    async markFailed(eventId: string, errorMessage: string) {
+      await pool.execute(
+        `UPDATE outbox_events
+         SET status = 'FAILED', last_error = ?
+         WHERE id = ?`,
+        [errorMessage, eventId],
+      );
+    },
+  };
+}
+
 /**
- * Polls `outbox_events` with SKIP LOCKED and delivers Webhook notifications reliably
- * with HMAC signatures and exponential backoff retries.
+ * Polls `outbox_events` (MySQL SKIP LOCKED or SQLite WAL) and delivers Webhook notifications
+ * reliably with HMAC signatures and exponential backoff retries.
  */
 export class OutboxWebhookDispatcher {
-  private readonly pool: mysql.Pool;
+  private readonly store: OutboxStore;
   private readonly webhookUrl: string | null;
   private readonly webhookFormat: WebhookFormat;
   private readonly signingSecret: string | null;
@@ -95,7 +188,13 @@ export class OutboxWebhookDispatcher {
   private sleepAbort: (() => void) | null = null;
 
   constructor(options: OutboxDispatcherOptions) {
-    this.pool = options.pool;
+    if (options.store) {
+      this.store = options.store;
+    } else if (options.pool) {
+      this.store = createMysqlOutboxStore(options.pool);
+    } else {
+      throw new Error("OutboxWebhookDispatcher requires either `store` or `pool`");
+    }
     this.webhookUrl = options.webhookUrl ?? null;
     this.webhookFormat = options.webhookFormat ?? "generic";
     this.signingSecret = options.signingSecret ?? null;
@@ -115,7 +214,10 @@ export class OutboxWebhookDispatcher {
       return false;
     }
 
-    const event = await this.claimNextEvent();
+    const event = await this.store.claimNextEvent({
+      tenantId: this.tenantId,
+      claimLeaseMs: this.timeoutMs + 5_000,
+    });
     if (!event) return false;
 
     const formattedPayload = formatWebhookPayload(this.webhookFormat, event);
@@ -148,31 +250,14 @@ export class OutboxWebhookDispatcher {
         }
       }
 
-      await this.pool.execute(
-        `UPDATE outbox_events
-         SET status = 'DELIVERED', delivered_at = NOW(3), last_error = NULL
-         WHERE id = ?`,
-        [event.id],
-      );
+      await this.store.markDelivered(event.id);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       if (event.attemptCount < event.maxAttempts) {
         const delayMs = this.baseRetryDelayMs * Math.pow(2, Math.max(0, event.attemptCount - 1));
-        await this.pool.execute(
-          `UPDATE outbox_events
-           SET status = 'PENDING',
-               next_attempt_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND),
-               last_error = ?
-           WHERE id = ?`,
-          [Math.round(delayMs) * 1000, errorMessage, event.id],
-        );
+        await this.store.markRetry(event.id, delayMs, errorMessage);
       } else {
-        await this.pool.execute(
-          `UPDATE outbox_events
-           SET status = 'FAILED', last_error = ?
-           WHERE id = ?`,
-          [errorMessage, event.id],
-        );
+        await this.store.markFailed(event.id, errorMessage);
       }
     }
 
@@ -216,53 +301,6 @@ export class OutboxWebhookDispatcher {
           resolve();
         };
       });
-    }
-  }
-
-  private async claimNextEvent(): Promise<OutboxEventRecord | null> {
-    const claimLeaseMicros = (this.timeoutMs + 5_000) * 1000;
-    const conn = await this.pool.getConnection();
-
-    try {
-      await conn.beginTransaction();
-
-      const tenantClause = this.tenantId ? "AND tenant_id = ?" : "";
-      const params = this.tenantId ? [this.tenantId] : [];
-
-      const [rows] = await conn.query<OutboxRow[]>(
-        `SELECT * FROM outbox_events
-         WHERE status = 'PENDING' AND next_attempt_at <= NOW(3) ${tenantClause}
-         ORDER BY next_attempt_at ASC, id ASC
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED`,
-        params,
-      );
-      const row = rows[0];
-      if (!row) {
-        await conn.commit();
-        return null;
-      }
-
-      await conn.execute(
-        `UPDATE outbox_events
-         SET attempt_count = attempt_count + 1,
-             next_attempt_at = DATE_ADD(NOW(3), INTERVAL ? MICROSECOND)
-         WHERE id = ?`,
-        [claimLeaseMicros, row.id],
-      );
-
-      const [updated] = await conn.query<OutboxRow[]>(
-        `SELECT * FROM outbox_events WHERE id = ? LIMIT 1`,
-        [row.id],
-      );
-      await conn.commit();
-
-      return updated[0] ? mapOutboxRow(updated[0]) : null;
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      throw err;
-    } finally {
-      conn.release();
     }
   }
 }

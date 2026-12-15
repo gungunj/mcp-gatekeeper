@@ -71,6 +71,14 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
   if (config.storageMode === "sqlite") {
     const sqliteRepo = new SqliteJobRepository(config.sqlitePath);
     const memoryBus = new InMemoryJobWakeupBus();
+    const outboxDispatcher = new OutboxWebhookDispatcher({
+      store: sqliteRepo.asOutboxStore(),
+      webhookUrl: config.webhook.approvalUrl,
+      webhookFormat: config.webhook.format,
+      signingSecret: config.webhook.signingSecret,
+      timeoutMs: config.webhook.timeoutMs,
+    });
+    outboxDispatcher.start();
 
     jobRepository = sqliteRepo;
     revocationStore = new InMemoryTokenRevocationStore();
@@ -83,6 +91,7 @@ export async function startGateway(overrideConfig?: AppConfig): Promise<void> {
     checkPrimaryDb = () => sqliteRepo.ping();
     checkCache = async () => ({ ok: true, latencyMs: 0 });
     cleanupResources = async () => {
+      await outboxDispatcher.stop();
       sqliteRepo.close();
     };
   } else {
