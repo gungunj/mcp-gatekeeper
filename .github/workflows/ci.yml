@@ -72,6 +72,12 @@ jobs:
       - name: Build
         run: pnpm run build
 
+      - name: Build static Next.js console
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm run web:typecheck
+          pnpm run web:build
+
       - name: Apply MySQL migrations
         run: pnpm db:migrate
 

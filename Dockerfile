@@ -1,6 +1,19 @@
 ARG NODE_IMAGE=node:22-alpine
 
-# Stage 1: Build TypeScript ESM output
+# Stage 1: Build static Next.js console bundle (web/out)
+FROM ${NODE_IMAGE} AS web-builder
+WORKDIR /app/web
+
+RUN corepack enable && corepack prepare pnpm@10.6.5 --activate
+
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY web ./
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN pnpm run build
+
+# Stage 2: Build TypeScript ESM gateway output
 FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 
@@ -12,7 +25,7 @@ RUN pnpm install --frozen-lockfile
 COPY src ./src
 RUN pnpm run build
 
-# Stage 2: Minimal production runtime
+# Stage 3: Minimal single-process production runtime (Gateway API + Static Next.js Dashboard)
 FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 
@@ -26,6 +39,7 @@ COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --prod --frozen-lockfile && pnpm store prune
 
 COPY --from=builder /app/dist ./dist
+COPY --from=web-builder /app/web/out ./dist/public
 COPY migrations ./migrations
 COPY eval ./eval
 

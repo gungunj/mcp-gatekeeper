@@ -9,5 +9,6 @@ coverage/
 .artifacts/
 .gatekeeper/
 web/.next/
+web/out/
 web/node_modules/
 *.tsbuildinfo

@@ -42,7 +42,6 @@
     "test": "tsx --test test/*.test.ts",
     "web:dev": "pnpm --dir web dev",
     "web:build": "pnpm --dir web build",
-    "web:start": "pnpm --dir web start",
     "web:typecheck": "pnpm --dir web typecheck"
   },
   "dependencies": {

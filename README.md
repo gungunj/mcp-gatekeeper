@@ -97,13 +97,13 @@ In a second terminal, run the 6-step end-to-end walkthrough (Health → JWT → 
 pnpm run demo
 ```
 
-Open the built-in zero-dependency console at **`http://127.0.0.1:3000/dashboard`**, or launch the standalone **Next.js Console** (`http://127.0.0.1:3001`) below.
+Open the unified Next.js Web Console directly at **`http://127.0.0.1:3000/dashboard`** (build it once with `pnpm --dir web install && pnpm web:build`).
 
 ---
 
-## Web Console (Next.js Standalone Dashboard)
+## Web Console (Unified Next.js 15 Static Dashboard)
 
-MCP-Gatekeeper includes a standalone **Next.js 15 (App Router + Tailwind CSS v4)** operations console in [`web/`](./web). Built-in runtime BFF proxy routes (`/api/[...path]`, `/mcp`, `/health`, and unbuffered SSE streaming at `/api/events/stream`) let a single build point to any `GATEWAY_API_URL` at runtime.
+MCP-Gatekeeper ships a single **Next.js 15 (App Router + Tailwind CSS v4)** operations console in [`web/`](./web), statically exported (`output: "export"`) and served directly by the Fastify gateway at `GET /dashboard` — **one process, zero BFF proxy, zero duplicate UI**.
 
 ![MCP-Gatekeeper Next.js Dashboard — Approvals & Circuit Breakers](./docs/dashboard-overview.png)
 
@@ -114,20 +114,17 @@ MCP-Gatekeeper includes a standalone **Next.js 15 (App Router + Tailwind CSS v4)
 
 </details>
 
-- **6 Operational Modules**: Approvals & Circuit Breakers, Flight Recorder & Replay Inspector, MCP Playground (5 built-in security/policy presets + `Ctrl/⌘ + Enter`), Jobs & FTS5 Artifact Search, Dynamic Hot-Reload Policies, and Immutable Audit & OTel GenAI Traces.
+- **7 Operational Modules**: Approvals & Circuit Breakers, Flight Recorder & Replay Inspector, MCP Playground (5 built-in security/policy presets + `Ctrl/⌘ + Enter`), Jobs & FTS5 Artifact Search, Dynamic Upstreams (Hot-Register & Probe), Dynamic Hot-Reload Policies, and Immutable Audit & OTel GenAI Traces.
 - **UX Highlights**: Live SSE status indicator, collapsible JWT session panel, clickable KPI cards with warning states, dark/light theme toggle, and non-blocking toast notifications.
 
 ```bash
-# Development (proxies to http://127.0.0.1:3000 by default)
+# Build static console bundle (served automatically by the gateway at http://127.0.0.1:3000/dashboard)
 pnpm --dir web install
-pnpm web:dev
-
-# Production standalone server (build once, set GATEWAY_API_URL at runtime)
 pnpm web:build
-GATEWAY_API_URL=http://127.0.0.1:3000 pnpm web:start
-```
 
-> A zero-dependency fallback console remains embedded in the Fastify gateway at `GET /dashboard`.
+# Optional: Next.js HMR dev server on :3001 (auto-rewrites /api, /mcp, /health -> :3000)
+pnpm web:dev
+```
 
 ---
 

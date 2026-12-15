@@ -111,7 +111,7 @@ test("GET /api/metrics returns tenant-isolated job/approval/outbox counts and ci
   assert.equal(resB.json().recentJobs.length, 0);
 });
 
-test("GET /dashboard serves the multi-tab interactive console UI", async (t) => {
+test("GET /dashboard serves the unified static Next.js console UI", async (t) => {
   const app = buildApp({
     pingMysql: async () => ({ ok: true, latencyMs: 1 }),
     pingRedis: async () => ({ ok: true, latencyMs: 1 }),
@@ -123,9 +123,8 @@ test("GET /dashboard serves the multi-tab interactive console UI", async (t) => 
   assert.match(String(res.headers["content-type"]), /text\/html/);
   assert.match(res.body, /MCP-Gatekeeper Dashboard/);
   assert.match(res.body, /MCP Playground/);
-  assert.match(res.body, /FTS5 Line-Level Artifact Search/);
-  assert.match(res.body, /Immutable Audit Log/);
-  assert.match(res.body, /\/api\/events\/stream/);
+  assert.match(res.body, /Flight Recorder/);
+  assert.match(res.body, /Upstreams/);
 });
 
 test("GET /api/events/stream enforces JWT auth and emits tenant-isolated SSE snapshot", async (t) => {
